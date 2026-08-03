@@ -2473,6 +2473,713 @@ TEST_F_FORK(layout1, rename_dir)
 	ASSERT_EQ(0, rmdir(dir_s1d3));
 }
 
+TEST_F(layout1, supervisor_access_check_basic)
+{
+	const struct landlock_ruleset_attr ruleset_attr = {
+		.handled_access_fs = LANDLOCK_ACCESS_FS_READ_FILE |
+				     LANDLOCK_ACCESS_FS_READ_DIR,
+	};
+	int supervisor_fd, supervisee_fd;
+
+	supervisor_fd = landlock_create_ruleset(
+		&ruleset_attr, sizeof(ruleset_attr),
+		LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (supervisor_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, supervisor_fd);
+
+	/* Allow access to dir_s1d2 only. */
+	add_path_beneath(_metadata, supervisor_fd,
+			 LANDLOCK_ACCESS_FS_READ_FILE |
+				 LANDLOCK_ACCESS_FS_READ_DIR,
+			 dir_s1d2, 0);
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+
+	supervisee_fd = ioctl(supervisor_fd,
+			      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, supervisee_fd);
+
+	enforce_ruleset(_metadata, supervisee_fd);
+
+	/* Access to dir_s1d2 should be allowed. */
+	EXPECT_EQ(0, test_open(dir_s1d2, O_RDONLY | O_DIRECTORY));
+	EXPECT_EQ(0, test_open(file1_s1d2, O_RDONLY));
+
+	/* Access to dir_s1d1 should be denied (not in allowed path). */
+	EXPECT_EQ(EACCES, test_open(dir_s1d1, O_RDONLY | O_DIRECTORY));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+
+	ASSERT_EQ(0, close(supervisee_fd));
+	ASSERT_EQ(0, close(supervisor_fd));
+}
+
+static void
+run_dynamic_update_child(struct __test_metadata *const _metadata,
+			 const int supervisee_fd, const int ready_fd,
+			 const int go_fd)
+{
+	char buf;
+
+	enforce_ruleset(_metadata, supervisee_fd);
+	ASSERT_EQ(0, close(supervisee_fd));
+
+	/* Phase 1: rule added for dir_s1d2, but not committed yet. */
+	EXPECT_EQ(EACCES, test_open(dir_s1d2, O_RDONLY | O_DIRECTORY));
+	EXPECT_EQ(EACCES, test_open(dir_s1d1, O_RDONLY | O_DIRECTORY));
+
+	ASSERT_EQ(1, write(ready_fd, "1", 1));
+	ASSERT_EQ(1, read(go_fd, &buf, 1));
+
+	/* Phase 2: after first commit (dir_s1d2 allowed). */
+	EXPECT_EQ(0, test_open(dir_s1d2, O_RDONLY | O_DIRECTORY));
+	EXPECT_EQ(EACCES, test_open(dir_s1d1, O_RDONLY | O_DIRECTORY));
+
+	ASSERT_EQ(1, write(ready_fd, "2", 1));
+	ASSERT_EQ(1, read(go_fd, &buf, 1));
+
+	/* Phase 3: rule added for dir_s1d1, but not committed yet. */
+	EXPECT_EQ(0, test_open(dir_s1d2, O_RDONLY | O_DIRECTORY));
+	EXPECT_EQ(EACCES, test_open(dir_s1d1, O_RDONLY | O_DIRECTORY));
+
+	ASSERT_EQ(1, write(ready_fd, "3", 1));
+	ASSERT_EQ(1, read(go_fd, &buf, 1));
+
+	/* Phase 4: after second commit (both dir_s1d2 and dir_s1d1 allowed). */
+	EXPECT_EQ(0, test_open(dir_s1d2, O_RDONLY | O_DIRECTORY));
+	EXPECT_EQ(0, test_open(dir_s1d1, O_RDONLY | O_DIRECTORY));
+	EXPECT_EQ(EACCES, test_open(dir_s2d1, O_RDONLY | O_DIRECTORY));
+
+	ASSERT_EQ(0, close(ready_fd));
+	ASSERT_EQ(0, close(go_fd));
+}
+
+TEST_F(layout1, supervisor_dynamic_rule_update)
+{
+	const struct landlock_ruleset_attr ruleset_attr = {
+		.handled_access_fs = LANDLOCK_ACCESS_FS_READ_DIR,
+	};
+	int supervisor_fd, supervisee_fd;
+	int pipe_parent_to_child[2], pipe_child_to_parent[2];
+	pid_t child;
+	int status;
+	char buf;
+
+	supervisor_fd = landlock_create_ruleset(
+		&ruleset_attr, sizeof(ruleset_attr),
+		LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (supervisor_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, supervisor_fd);
+
+	ASSERT_EQ(0, pipe2(pipe_parent_to_child, O_CLOEXEC));
+	ASSERT_EQ(0, pipe2(pipe_child_to_parent, O_CLOEXEC));
+
+	/* Add initial rule for dir_s1d2 without committing yet. */
+	add_path_beneath(_metadata, supervisor_fd, LANDLOCK_ACCESS_FS_READ_DIR,
+			 dir_s1d2, 0);
+
+	supervisee_fd = ioctl(supervisor_fd,
+			      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, supervisee_fd);
+
+	child = fork();
+	ASSERT_LE(0, child);
+	if (child == 0) {
+		EXPECT_EQ(0, close(pipe_parent_to_child[1]));
+		EXPECT_EQ(0, close(pipe_child_to_parent[0]));
+		EXPECT_EQ(0, close(supervisor_fd));
+
+		run_dynamic_update_child(_metadata, supervisee_fd,
+					 pipe_child_to_parent[1],
+					 pipe_parent_to_child[0]);
+		_exit(_metadata->exit_code);
+	}
+
+	ASSERT_EQ(0, close(pipe_parent_to_child[0]));
+	ASSERT_EQ(0, close(pipe_child_to_parent[1]));
+	ASSERT_EQ(0, close(supervisee_fd));
+
+	/* Phase 1 -> 2: commit initial dir_s1d2 rule. */
+	ASSERT_EQ(1, read(pipe_child_to_parent[0], &buf, 1));
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	ASSERT_EQ(1, write(pipe_parent_to_child[1], "1", 1));
+
+	/* Phase 2 -> 3: add dir_s1d1 rule without committing. */
+	ASSERT_EQ(1, read(pipe_child_to_parent[0], &buf, 1));
+	add_path_beneath(_metadata, supervisor_fd, LANDLOCK_ACCESS_FS_READ_DIR,
+			 dir_s1d1, 0);
+	ASSERT_EQ(1, write(pipe_parent_to_child[1], "2", 1));
+
+	/* Phase 3 -> 4: commit dir_s1d1 rule. */
+	ASSERT_EQ(1, read(pipe_child_to_parent[0], &buf, 1));
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	ASSERT_EQ(1, write(pipe_parent_to_child[1], "3", 1));
+
+	ASSERT_EQ(0, close(pipe_child_to_parent[0]));
+	ASSERT_EQ(0, close(pipe_parent_to_child[1]));
+
+	ASSERT_EQ(child, waitpid(child, &status, 0));
+	ASSERT_EQ(1, WIFEXITED(status));
+	ASSERT_EQ(EXIT_SUCCESS, WEXITSTATUS(status));
+
+	ASSERT_EQ(0, close(supervisor_fd));
+}
+
+struct shared_supervisor_case {
+	const char *static_allowed;
+	const char *static_denied;
+	int below_fd;
+	int above_fd;
+	int expected_s2d2_after_commit;
+};
+
+static void
+run_shared_supervisor_child(struct __test_metadata *const _metadata,
+			    const struct shared_supervisor_case *const tc,
+			    const int supervisee_fd, const int ready_fd,
+			    const int go_fd)
+{
+	char buf;
+
+	if (tc->below_fd >= 0)
+		enforce_ruleset(_metadata, tc->below_fd);
+	enforce_ruleset(_metadata, supervisee_fd);
+	ASSERT_EQ(0, close(supervisee_fd));
+	if (tc->above_fd >= 0)
+		enforce_ruleset(_metadata, tc->above_fd);
+
+	/* Phase 1: before the shared supervisor commits dynamic rules. */
+	EXPECT_EQ(0, test_open(tc->static_allowed, O_RDONLY));
+	EXPECT_EQ(EACCES, test_open(tc->static_denied, O_RDONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s2d1, O_RDONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s2d2, O_RDONLY));
+
+	/* Signal parent that Phase 1 checks completed, then wait for commit. */
+	ASSERT_EQ(1, write(ready_fd, "1", 1));
+	ASSERT_EQ(0, close(ready_fd));
+	ASSERT_EQ(0, read(go_fd, &buf, 1));
+	ASSERT_EQ(0, close(go_fd));
+
+	/* Phase 2: after supervisor commits READ_FILE on dir_s2d1. */
+	EXPECT_EQ(0, test_open(tc->static_allowed, O_RDONLY));
+	EXPECT_EQ(EACCES, test_open(tc->static_denied, O_RDONLY));
+	EXPECT_EQ(0, test_open(file1_s2d1, O_RDONLY));
+	EXPECT_EQ(tc->expected_s2d2_after_commit,
+		  test_open(file1_s2d2, O_RDONLY));
+}
+
+TEST_F(layout1, supervisor_shared_unrelated_domains)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_access_fs = LANDLOCK_ACCESS_FS_READ_FILE,
+	};
+	const struct rule rules_all[] = {
+		{
+			.path = TMP_DIR,
+			.access = LANDLOCK_ACCESS_FS_READ_FILE,
+		},
+		{},
+	};
+	const struct rule rules_partial[] = {
+		{
+			.path = dir_s1d1,
+			.access = LANDLOCK_ACCESS_FS_READ_FILE,
+		},
+		{
+			.path = file1_s2d1,
+			.access = LANDLOCK_ACCESS_FS_READ_FILE,
+		},
+		{},
+	};
+	int supervisor_fd, plain_all_fd, plain_partial_fd;
+	int supervisee_fds[4], ready_pipes[4][2], go_pipe[2];
+	pid_t children[4];
+	char buf;
+	size_t i, j;
+
+	supervisor_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (supervisor_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, supervisor_fd);
+
+	plain_all_fd = create_ruleset(_metadata, LANDLOCK_ACCESS_FS_READ_FILE,
+				      rules_all);
+	plain_partial_fd = create_ruleset(
+		_metadata, LANDLOCK_ACCESS_FS_READ_FILE, rules_partial);
+
+	/*
+	 * Four unrelated domains sharing one supervisor via distinct
+	 * supervisee rulesets at different layer heights:
+	 * 0, 1: same depth (layer 0) with different static rules
+	 * 2:    supervisor above an unsupervised layer (layer 1)
+	 * 3:    supervisor below an unsupervised layer (layer 0, layer 1 on top)
+	 */
+	const struct shared_supervisor_case cases[4] = {
+		{
+			.static_allowed = file1_s1d1,
+			.static_denied = file2_s1d1,
+			.below_fd = -1,
+			.above_fd = -1,
+			.expected_s2d2_after_commit = 0,
+		},
+		{
+			.static_allowed = file2_s1d1,
+			.static_denied = file1_s1d1,
+			.below_fd = -1,
+			.above_fd = -1,
+			.expected_s2d2_after_commit = 0,
+		},
+		{
+			.static_allowed = file1_s1d2,
+			.static_denied = file1_s1d1,
+			.below_fd = plain_all_fd,
+			.above_fd = -1,
+			.expected_s2d2_after_commit = 0,
+		},
+		{
+			.static_allowed = file2_s1d2,
+			.static_denied = file1_s1d1,
+			.below_fd = -1,
+			.above_fd = plain_partial_fd,
+			.expected_s2d2_after_commit = EACCES,
+		},
+	};
+
+	ASSERT_EQ(0, pipe2(go_pipe, O_CLOEXEC));
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		supervisee_fds[i] = ioctl(
+			supervisor_fd, LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+		ASSERT_LE(0, supervisee_fds[i]);
+		add_path_beneath(_metadata, supervisee_fds[i],
+				 LANDLOCK_ACCESS_FS_READ_FILE,
+				 cases[i].static_allowed, 0);
+		ASSERT_EQ(0, pipe2(ready_pipes[i], O_CLOEXEC));
+	}
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		children[i] = fork();
+		ASSERT_LE(0, children[i]);
+		if (children[i] == 0) {
+			EXPECT_EQ(0, close(supervisor_fd));
+			EXPECT_EQ(0, close(go_pipe[1]));
+			for (j = 0; j < ARRAY_SIZE(cases); j++) {
+				EXPECT_EQ(0, close(ready_pipes[j][0]));
+				if (j != i) {
+					EXPECT_EQ(0, close(ready_pipes[j][1]));
+					EXPECT_EQ(0, close(supervisee_fds[j]));
+				}
+			}
+			run_shared_supervisor_child(_metadata, &cases[i],
+						    supervisee_fds[i],
+						    ready_pipes[i][1],
+						    go_pipe[0]);
+			EXPECT_EQ(0, close(plain_partial_fd));
+			EXPECT_EQ(0, close(plain_all_fd));
+			_exit(_metadata->exit_code);
+		}
+	}
+
+	ASSERT_EQ(0, close(go_pipe[0]));
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		ASSERT_EQ(0, close(ready_pipes[i][1]));
+		ASSERT_EQ(0, close(supervisee_fds[i]));
+	}
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		ASSERT_EQ(1, read(ready_pipes[i][0], &buf, 1));
+		ASSERT_EQ(0, close(ready_pipes[i][0]));
+	}
+
+	add_path_beneath(_metadata, supervisor_fd, LANDLOCK_ACCESS_FS_READ_FILE,
+			 dir_s2d1, 0);
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+
+	/* Wake all children by closing the shared broadcast pipe. */
+	ASSERT_EQ(0, close(go_pipe[1]));
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		int status;
+
+		ASSERT_EQ(children[i], waitpid(children[i], &status, 0));
+		ASSERT_EQ(1, WIFEXITED(status));
+		ASSERT_EQ(EXIT_SUCCESS, WEXITSTATUS(status));
+	}
+
+	ASSERT_EQ(0, close(plain_partial_fd));
+	ASSERT_EQ(0, close(plain_all_fd));
+	ASSERT_EQ(0, close(supervisor_fd));
+}
+
+FIXTURE(supervisor_refer)
+{
+	int supervisor_fd;
+	int supervisee_fd;
+};
+
+static const __u64 access_refer = LANDLOCK_ACCESS_FS_REFER |
+				 LANDLOCK_ACCESS_FS_MAKE_REG |
+				 LANDLOCK_ACCESS_FS_REMOVE_FILE;
+
+FIXTURE_SETUP(supervisor_refer)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_access_fs = access_refer | LANDLOCK_ACCESS_FS_READ_FILE,
+	};
+
+	self->supervisor_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (self->supervisor_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, self->supervisor_fd);
+	self->supervisee_fd = ioctl(self->supervisor_fd,
+				    LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, self->supervisee_fd);
+
+	prepare_layout(_metadata);
+	create_layout1(_metadata);
+}
+
+FIXTURE_TEARDOWN_PARENT(supervisor_refer)
+{
+	remove_layout1(_metadata);
+	cleanup_layout(_metadata);
+}
+
+TEST_F(supervisor_refer, parent_grants)
+{
+	const __u64 branch_access = access_refer & ~LANDLOCK_ACCESS_FS_REFER;
+	const struct landlock_ruleset_attr attr = {
+		.handled_access_fs = access_refer,
+	};
+	int supervisor2_fd, supervisee2_fd;
+
+	add_path_beneath(_metadata, self->supervisor_fd, branch_access, dir_s1d2, 0);
+	add_path_beneath(_metadata, self->supervisor_fd, branch_access, dir_s2d2, 0);
+	/* The common pathwalk must find this grant above the test mount. */
+	add_path_beneath(_metadata, self->supervisor_fd, LANDLOCK_ACCESS_FS_REFER,
+			 "/", 0);
+	ASSERT_EQ(0, ioctl(self->supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+
+	enforce_ruleset(_metadata, self->supervisee_fd);
+	ASSERT_EQ(0, close(self->supervisee_fd));
+
+	/* Exercise two distinct supervisors stacked across domain layers. */
+	supervisor2_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	ASSERT_LE(0, supervisor2_fd);
+	supervisee2_fd = ioctl(supervisor2_fd,
+			       LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, supervisee2_fd);
+	add_path_beneath(_metadata, supervisor2_fd, branch_access, dir_s1d1, 0);
+	add_path_beneath(_metadata, supervisor2_fd, branch_access, dir_s2d1, 0);
+	add_path_beneath(_metadata, supervisor2_fd, LANDLOCK_ACCESS_FS_REFER,
+			 TMP_DIR, 0);
+
+	enforce_ruleset(_metadata, supervisee2_fd);
+
+	/* Uncommitted second supervisor must still deny. */
+	ASSERT_EQ(-1, rename(file1_s1d2, file2_s1d2));
+	ASSERT_EQ(EACCES, errno);
+
+	ASSERT_EQ(0, ioctl(supervisor2_fd, LANDLOCK_IOCTL_COMMIT, 0));
+
+	/* First supervisor still denies dir_s1d1 even though second allows it. */
+	ASSERT_EQ(-1, rename(file1_s1d1, file1_s2d2));
+	ASSERT_EQ(EACCES, errno);
+	ASSERT_EQ(0, rename(file1_s1d2, file2_s1d2));
+	ASSERT_EQ(0, unlink(file2_s2d3));
+	ASSERT_EQ(0, link(file2_s1d2, file2_s2d3));
+	ASSERT_EQ(0, rename(file2_s1d2, file1_s2d2));
+
+	ASSERT_EQ(0, close(supervisee2_fd));
+	ASSERT_EQ(0, close(supervisor2_fd));
+	ASSERT_EQ(0, close(self->supervisor_fd));
+}
+
+TEST_F(supervisor_refer, destination_gain)
+{
+	add_path_beneath(_metadata, self->supervisee_fd, access_refer, TMP_DIR, 0);
+	add_path_beneath(_metadata, self->supervisor_fd, LANDLOCK_ACCESS_FS_READ_FILE,
+			 dir_s2d2, 0);
+	ASSERT_EQ(0, ioctl(self->supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	enforce_ruleset(_metadata, self->supervisee_fd);
+	ASSERT_EQ(0, close(self->supervisee_fd));
+
+	ASSERT_EQ(0, unlink(file2_s2d3));
+	/* READ_FILE is not needed to rename/link, but gaining it is forbidden. */
+	ASSERT_EQ(-1, link(file1_s1d2, file2_s2d3));
+	ASSERT_EQ(EXDEV, errno);
+	ASSERT_EQ(-1, rename(file1_s1d2, file1_s2d2));
+	ASSERT_EQ(EXDEV, errno);
+
+	/* A grant on the source inode already permits the destination access. */
+	add_path_beneath(_metadata, self->supervisor_fd, LANDLOCK_ACCESS_FS_READ_FILE,
+			 file1_s1d2, 0);
+	ASSERT_EQ(0, ioctl(self->supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	ASSERT_EQ(0, link(file1_s1d2, file2_s2d3));
+	ASSERT_EQ(0, rename(file1_s1d2, file1_s2d2));
+
+	ASSERT_EQ(0, close(self->supervisor_fd));
+}
+
+TEST_F(supervisor_refer, exchange_child_grant)
+{
+	add_path_beneath(_metadata, self->supervisee_fd, access_refer, TMP_DIR, 0);
+	add_path_beneath(_metadata, self->supervisor_fd, LANDLOCK_ACCESS_FS_READ_FILE,
+			 dir_s1d2, 0);
+	ASSERT_EQ(0, ioctl(self->supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	enforce_ruleset(_metadata, self->supervisee_fd);
+	ASSERT_EQ(0, close(self->supervisee_fd));
+
+	/* The second child would gain READ_FILE by moving into dir_s1d2. */
+	ASSERT_EQ(-1, renameat2(AT_FDCWD, file1_s1d2, AT_FDCWD, file1_s2d2,
+				RENAME_EXCHANGE));
+	ASSERT_EQ(EXDEV, errno);
+
+	add_path_beneath(_metadata, self->supervisor_fd, LANDLOCK_ACCESS_FS_READ_FILE,
+			 file1_s2d2, 0);
+	ASSERT_EQ(0, ioctl(self->supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	ASSERT_EQ(0, renameat2(AT_FDCWD, file1_s1d2, AT_FDCWD, file1_s2d2,
+			       RENAME_EXCHANGE));
+
+	ASSERT_EQ(0, close(self->supervisor_fd));
+}
+
+FIXTURE(supervisor_intersect)
+{
+	int supervisor_fd;
+	int supervisee_fd;
+};
+
+FIXTURE_VARIANT(supervisor_intersect)
+{
+	const __u64 intersect_access;
+	const int expect_read;
+	const int expect_write;
+	const int expect_read_dir;
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_intersect, keep_read) {
+	/* clang-format on */
+	.intersect_access = LANDLOCK_ACCESS_FS_READ_FILE,
+	.expect_read = 0,
+	.expect_write = EACCES,
+	.expect_read_dir = EACCES,
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_intersect, intersect_with_ungranted) {
+	/* clang-format on */
+	.intersect_access = LANDLOCK_ACCESS_FS_READ_FILE |
+			    LANDLOCK_ACCESS_FS_READ_DIR,
+	.expect_read = 0,
+	.expect_write = EACCES,
+	.expect_read_dir = EACCES,
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_intersect, disjoint_ungranted) {
+	/* clang-format on */
+	.intersect_access = LANDLOCK_ACCESS_FS_READ_DIR,
+	.expect_read = EACCES,
+	.expect_write = EACCES,
+	.expect_read_dir = EACCES,
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_intersect, remove_all) {
+	/* clang-format on */
+	.intersect_access = 0,
+	.expect_read = EACCES,
+	.expect_write = EACCES,
+	.expect_read_dir = EACCES,
+};
+
+FIXTURE_SETUP(supervisor_intersect)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_access_fs = LANDLOCK_ACCESS_FS_READ_FILE |
+				     LANDLOCK_ACCESS_FS_WRITE_FILE |
+				     LANDLOCK_ACCESS_FS_READ_DIR,
+	};
+
+	self->supervisor_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (self->supervisor_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, self->supervisor_fd);
+	self->supervisee_fd = ioctl(self->supervisor_fd,
+				    LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, self->supervisee_fd);
+
+	prepare_layout(_metadata);
+	create_layout1(_metadata);
+}
+
+FIXTURE_TEARDOWN_PARENT(supervisor_intersect)
+{
+	remove_layout1(_metadata);
+	cleanup_layout(_metadata);
+}
+
+TEST_F(supervisor_intersect, intersect_rules)
+{
+	struct landlock_path_beneath_attr unhandled = {
+		.allowed_access = LANDLOCK_ACCESS_FS_EXECUTE,
+	};
+
+	/* Add READ_FILE | WRITE_FILE on dir_s1d1 (READ_DIR not granted). */
+	add_path_beneath(_metadata, self->supervisor_fd,
+			 LANDLOCK_ACCESS_FS_READ_FILE |
+				 LANDLOCK_ACCESS_FS_WRITE_FILE,
+			 dir_s1d1, 0);
+
+	enforce_ruleset(_metadata, self->supervisee_fd);
+	ASSERT_EQ(0, close(self->supervisee_fd));
+
+	/* Before commit: nothing allowed yet. */
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_WRONLY));
+	EXPECT_EQ(EACCES, test_open(dir_s1d1, O_RDONLY | O_DIRECTORY));
+
+	/* After first commit: read and write allowed on dir_s1d1. */
+	ASSERT_EQ(0, ioctl(self->supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	EXPECT_EQ(0, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(0, test_open(file1_s1d1, O_WRONLY));
+	EXPECT_EQ(EACCES, test_open(dir_s1d1, O_RDONLY | O_DIRECTORY));
+	EXPECT_EQ(EACCES, test_open(file1_s2d1, O_RDONLY));
+
+	/* Intersecting with an unhandled access right must fail with EINVAL. */
+	unhandled.parent_fd = open(dir_s1d1, O_PATH | O_CLOEXEC);
+	ASSERT_LE(0, unhandled.parent_fd);
+	EXPECT_EQ(-1, landlock_add_rule(self->supervisor_fd,
+					LANDLOCK_RULE_PATH_BENEATH, &unhandled,
+					LANDLOCK_ADD_RULE_INTERSECT));
+	EXPECT_EQ(EINVAL, errno);
+	ASSERT_EQ(0, close(unhandled.parent_fd));
+
+	/*
+	 * Intersecting a path with no existing rule must succeed without
+	 * granting access.
+	 */
+	add_path_beneath(_metadata, self->supervisor_fd,
+			 LANDLOCK_ACCESS_FS_READ_FILE, dir_s2d1,
+			 LANDLOCK_ADD_RULE_INTERSECT);
+
+	/* Intersect dir_s1d1 with the variant's access mask. */
+	add_path_beneath(_metadata, self->supervisor_fd,
+			 variant->intersect_access, dir_s1d1,
+			 LANDLOCK_ADD_RULE_INTERSECT);
+
+	/* Before commit: previous grants still apply. */
+	EXPECT_EQ(0, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(0, test_open(file1_s1d1, O_WRONLY));
+
+	/* After commit: intersected access rights take effect. */
+	ASSERT_EQ(0, ioctl(self->supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	EXPECT_EQ(variant->expect_read, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(variant->expect_write, test_open(file1_s1d1, O_WRONLY));
+	EXPECT_EQ(variant->expect_read_dir,
+		  test_open(dir_s1d1, O_RDONLY | O_DIRECTORY));
+	EXPECT_EQ(EACCES, test_open(file1_s2d1, O_RDONLY));
+
+	ASSERT_EQ(0, close(self->supervisor_fd));
+}
+
+FIXTURE(supervisor_layer_order) {};
+
+FIXTURE_VARIANT(supervisor_layer_order)
+{
+	const bool supervised_first;
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_layer_order, supervised_first) {
+	/* clang-format on */
+	.supervised_first = true,
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_layer_order, unsupervised_first) {
+	/* clang-format on */
+	.supervised_first = false,
+};
+
+FIXTURE_SETUP(supervisor_layer_order)
+{
+	prepare_layout(_metadata);
+	create_layout1(_metadata);
+}
+
+FIXTURE_TEARDOWN_PARENT(supervisor_layer_order)
+{
+	remove_layout1(_metadata);
+	cleanup_layout(_metadata);
+}
+
+/*
+ * Supervised layer A grants READ_FILE only on leaf file1_s1d2 while
+ * unsupervised layer B grants READ_FILE only on ancestor dir_s1d1.
+ * Access to file1_s1d2 must succeed in both layer order.
+ */
+TEST_F(supervisor_layer_order, leaf_and_ancestor)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_access_fs = LANDLOCK_ACCESS_FS_READ_FILE,
+	};
+	const struct rule ancestor_rules[] = {
+		{
+			.path = dir_s1d1,
+			.access = LANDLOCK_ACCESS_FS_READ_FILE,
+		},
+		{},
+	};
+	int supervisor_fd, supervisee_fd, plain_fd;
+
+	supervisor_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (supervisor_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, supervisor_fd);
+
+	supervisee_fd = ioctl(supervisor_fd,
+			      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, supervisee_fd);
+
+	plain_fd = create_ruleset(_metadata, LANDLOCK_ACCESS_FS_READ_FILE,
+				  ancestor_rules);
+
+	if (variant->supervised_first) {
+		enforce_ruleset(_metadata, supervisee_fd);
+		enforce_ruleset(_metadata, plain_fd);
+	} else {
+		enforce_ruleset(_metadata, plain_fd);
+		enforce_ruleset(_metadata, supervisee_fd);
+	}
+	ASSERT_EQ(0, close(plain_fd));
+	ASSERT_EQ(0, close(supervisee_fd));
+
+	/* Before supervisor commits leaf grant, file1_s1d2 is denied. */
+	EXPECT_EQ(EACCES, test_open(file1_s1d2, O_RDONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+
+	/* Supervisor grants READ_FILE only on leaf file1_s1d2. */
+	add_path_beneath(_metadata, supervisor_fd, LANDLOCK_ACCESS_FS_READ_FILE,
+			 file1_s1d2, 0);
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+
+	/*
+	 * Leaf grant (supervised) + ancestor grant (unsupervised) together
+	 * allow file1_s1d2, regardless of which layer is inner or outer.
+	 */
+	EXPECT_EQ(0, test_open(file1_s1d2, O_RDONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s2d1, O_RDONLY));
+
+	ASSERT_EQ(0, close(supervisor_fd));
+}
+
 TEST_F_FORK(layout1, reparent_refer)
 {
 	const struct rule layer1[] = {
@@ -8069,6 +8776,264 @@ TEST_F(audit_layout1, mount)
 	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
 	EXPECT_EQ(0, records.access);
 	EXPECT_EQ(1, records.domain);
+}
+
+TEST_F(audit_layout1, supervisor_quiet_dynamic)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_access_fs = LANDLOCK_ACCESS_FS_READ_FILE |
+				     LANDLOCK_ACCESS_FS_WRITE_FILE,
+		.quiet_access_fs = LANDLOCK_ACCESS_FS_READ_FILE,
+	};
+	struct audit_records records = {};
+	int supervisor_fd, supervisee_fd;
+
+	supervisor_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (supervisor_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, supervisor_fd);
+
+	supervisee_fd = ioctl(supervisor_fd,
+			      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, supervisee_fd);
+
+	/* Quiet-only rule on supervisee for dir_s2d1. */
+	add_path_beneath(_metadata, supervisee_fd, 0, dir_s2d1,
+			 LANDLOCK_ADD_RULE_QUIET);
+	enforce_ruleset(_metadata, supervisee_fd);
+	ASSERT_EQ(0, close(supervisee_fd));
+
+	/* Supervisee quiet rule suppresses READ_FILE log immediately. */
+	EXPECT_EQ(EACCES, test_open(file1_s2d1, O_RDONLY));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* WRITE_FILE is not in quiet_access_fs, so it is still logged. */
+	EXPECT_EQ(EACCES, test_open(file1_s2d1, O_WRONLY));
+	EXPECT_EQ(0, matches_log_fs(_metadata, self->audit_fd,
+				    "fs\\.write_file", file1_s2d1));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Before adding supervisor quiet rule, dir_s1d1 denial is logged. */
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(0, matches_log_fs(_metadata, self->audit_fd, "fs\\.read_file",
+				    file1_s1d1));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Adding supervisor quiet rule without commit must not quiet yet. */
+	add_path_beneath(_metadata, supervisor_fd, 0, dir_s1d1,
+			 LANDLOCK_ADD_RULE_QUIET);
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(0, matches_log_fs(_metadata, self->audit_fd, "fs\\.read_file",
+				    file1_s1d1));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* After commit, supervisor quiet rule suppresses READ_FILE logs. */
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s1d2, O_RDONLY));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Non-quieted access (WRITE_FILE) or O_RDWR must still be logged. */
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_WRONLY));
+	EXPECT_EQ(0, matches_log_fs(_metadata, self->audit_fd,
+				    "fs\\.write_file", file1_s1d1));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDWR));
+	EXPECT_EQ(0, matches_log_fs(_metadata, self->audit_fd,
+				    "fs\\.write_file,fs\\.read_file",
+				    file1_s1d1));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Intersect without QUIET clears the supervisor quiet flag on commit. */
+	add_path_beneath(_metadata, supervisor_fd, 0, dir_s1d1,
+			 LANDLOCK_ADD_RULE_INTERSECT);
+	/* Still quiet before commit. */
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Logged again after commit, while supervisee-quiet dir_s2d1 stays quiet. */
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(0, matches_log_fs(_metadata, self->audit_fd, "fs\\.read_file",
+				    file1_s1d1));
+	EXPECT_EQ(EACCES, test_open(file1_s2d1, O_RDONLY));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	ASSERT_EQ(0, close(supervisor_fd));
+}
+
+TEST_F(audit_layout1, supervisor_quiet_combined)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_access_fs = LANDLOCK_ACCESS_FS_READ_FILE |
+				     LANDLOCK_ACCESS_FS_WRITE_FILE,
+		.quiet_access_fs = LANDLOCK_ACCESS_FS_READ_FILE,
+	};
+	struct audit_records records = {};
+	int supervisor_fd, supervisee_fd;
+
+	supervisor_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (supervisor_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, supervisor_fd);
+
+	supervisee_fd = ioctl(supervisor_fd,
+			      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, supervisee_fd);
+
+	/*
+	 * dir_s1d1: supervisee grants WRITE_FILE (not quiet); supervisor will
+	 * later contribute QUIET.
+	 * dir_s2d1: supervisee contributes QUIET (no access); supervisor will
+	 * later grant WRITE_FILE (not quiet).
+	 */
+	add_path_beneath(_metadata, supervisee_fd,
+			 LANDLOCK_ACCESS_FS_WRITE_FILE, dir_s1d1, 0);
+	add_path_beneath(_metadata, supervisee_fd, 0, dir_s2d1,
+			 LANDLOCK_ADD_RULE_QUIET);
+	enforce_ruleset(_metadata, supervisee_fd);
+	ASSERT_EQ(0, close(supervisee_fd));
+
+	/* On dir_s1d1, O_RDWR is blocked only by READ_FILE and logged. */
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDWR));
+	EXPECT_EQ(0, matches_log_fs(_metadata, self->audit_fd, "fs\\.read_file",
+				    file1_s1d1));
+	/* On dir_s2d1, O_RDWR is blocked by WRITE_FILE|READ_FILE and logged. */
+	EXPECT_EQ(EACCES, test_open(file1_s2d1, O_RDWR));
+	EXPECT_EQ(0, matches_log_fs(_metadata, self->audit_fd,
+				    "fs\\.write_file,fs\\.read_file",
+				    file1_s2d1));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Supervisor contributes QUIET on dir_s1d1 and WRITE_FILE on dir_s2d1. */
+	add_path_beneath(_metadata, supervisor_fd, 0, dir_s1d1,
+			 LANDLOCK_ADD_RULE_QUIET);
+	add_path_beneath(_metadata, supervisor_fd,
+			 LANDLOCK_ACCESS_FS_WRITE_FILE, dir_s2d1, 0);
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+
+	/*
+	 * Both paths now allow O_WRONLY and deny O_RDWR only on READ_FILE,
+	 * which is quieted by supervisor (dir_s1d1) or supervisee (dir_s2d1).
+	 */
+	EXPECT_EQ(0, test_open(file1_s1d1, O_WRONLY));
+	EXPECT_EQ(0, test_open(file1_s2d1, O_WRONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDWR));
+	EXPECT_EQ(EACCES, test_open(file1_s2d1, O_RDWR));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	ASSERT_EQ(0, close(supervisor_fd));
+}
+
+TEST_F(audit_layout1, supervisor_quiet_intersect)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_access_fs = LANDLOCK_ACCESS_FS_READ_FILE |
+				     LANDLOCK_ACCESS_FS_WRITE_FILE,
+		.quiet_access_fs = LANDLOCK_ACCESS_FS_READ_FILE,
+	};
+	struct audit_records records = {};
+	int supervisor_fd, supervisee_fd;
+
+	supervisor_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (supervisor_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, supervisor_fd);
+
+	supervisee_fd = ioctl(supervisor_fd,
+			      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, supervisee_fd);
+
+	/*
+	 * On the supervisee ruleset, add WRITE_FILE + QUIET on dir_s2d1 and
+	 * intersect with WRITE_FILE without QUIET before enforcing: WRITE_FILE
+	 * stays allowed while QUIET is removed.
+	 */
+	add_path_beneath(_metadata, supervisee_fd,
+			 LANDLOCK_ACCESS_FS_WRITE_FILE, dir_s2d1,
+			 LANDLOCK_ADD_RULE_QUIET);
+	add_path_beneath(_metadata, supervisee_fd,
+			 LANDLOCK_ACCESS_FS_WRITE_FILE, dir_s2d1,
+			 LANDLOCK_ADD_RULE_INTERSECT);
+	enforce_ruleset(_metadata, supervisee_fd);
+	ASSERT_EQ(0, close(supervisee_fd));
+
+	EXPECT_EQ(0, test_open(file1_s2d1, O_WRONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s2d1, O_RDONLY));
+	EXPECT_EQ(0, matches_log_fs(_metadata, self->audit_fd, "fs\\.read_file",
+				    file1_s2d1));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/*
+	 * On the supervisor, grant WRITE_FILE + QUIET on dir_s1d1.
+	 * Intersecting an absent path (dir_s3d1) with INTERSECT | QUIET must
+	 * not create a quiet rule.
+	 */
+	add_path_beneath(_metadata, supervisor_fd,
+			 LANDLOCK_ACCESS_FS_WRITE_FILE, dir_s1d1,
+			 LANDLOCK_ADD_RULE_QUIET);
+	add_path_beneath(_metadata, supervisor_fd, 0, dir_s3d1,
+			 LANDLOCK_ADD_RULE_INTERSECT | LANDLOCK_ADD_RULE_QUIET);
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+
+	EXPECT_EQ(0, test_open(file1_s1d1, O_WRONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	EXPECT_EQ(EACCES, test_open(file1_s3d1, O_RDONLY));
+	EXPECT_EQ(0, matches_log_fs(_metadata, self->audit_fd, "fs\\.read_file",
+				    file1_s3d1));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/*
+	 * Intersecting with QUIET keeps both WRITE_FILE and the quiet flag.
+	 */
+	add_path_beneath(_metadata, supervisor_fd,
+			 LANDLOCK_ACCESS_FS_WRITE_FILE, dir_s1d1,
+			 LANDLOCK_ADD_RULE_INTERSECT | LANDLOCK_ADD_RULE_QUIET);
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+
+	EXPECT_EQ(0, test_open(file1_s1d1, O_WRONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/*
+	 * Intersecting without QUIET removes the quiet flag while preserving
+	 * WRITE_FILE, taking effect only after commit.
+	 */
+	add_path_beneath(_metadata, supervisor_fd,
+			 LANDLOCK_ACCESS_FS_WRITE_FILE, dir_s1d1,
+			 LANDLOCK_ADD_RULE_INTERSECT);
+	EXPECT_EQ(0, test_open(file1_s1d1, O_WRONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	EXPECT_EQ(0, test_open(file1_s1d1, O_WRONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(0, matches_log_fs(_metadata, self->audit_fd, "fs\\.read_file",
+				    file1_s1d1));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	ASSERT_EQ(0, close(supervisor_fd));
 }
 
 static bool debug_quiet_tests;
