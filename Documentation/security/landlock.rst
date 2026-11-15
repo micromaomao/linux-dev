@@ -332,14 +332,14 @@ Process credential
 Ruleset and domain
 ------------------
 
-A domain is a read-only ruleset tied to a set of subjects (i.e. tasks'
-credentials).  Each time a ruleset is enforced on a task, the current domain is
-duplicated and the ruleset is imported as a new layer of rules in the new
-domain.  Indeed, once in a domain, each rule is tied to a layer level.  To
-grant access to an object, at least one rule of each layer must allow the
-requested action on the object.  A task can then only transit to a new domain
-that is the intersection of the constraints from the current domain and those
-of a ruleset provided by the task.
+A domain is a read-only (except where a supervisor ruleset is used, see below)
+ruleset tied to a set of subjects (i.e. tasks' credentials).  Each time a
+ruleset is enforced on a task, the current domain is duplicated and the ruleset
+is imported as a new layer of rules in the new domain.  Indeed, once in a
+domain, each rule is tied to a layer level.  To grant access to an object, at
+least one rule of each layer must allow the requested action on the object.  A
+task can then only transit to a new domain that is the intersection of the
+constraints from the current domain and those of a ruleset provided by the task.
 
 The definition of a subject is implicit for a task sandboxing itself, which
 makes the reasoning much easier and helps avoid pitfalls.
@@ -384,6 +384,16 @@ Trace events
 
 See Documentation/trace/events-landlock.rst for trace event usage and format
 details; the full event reference lives there and is not duplicated here.
+
+Supervisor
+----------
+
+With a supervisor ruleset, It is possible to dynamically update the access
+rules of sandboxed processes even after the domain is created (compiled
+under ``CONFIG_SECURITY_LANDLOCK_SUPERVISE``).
+
+.. kernel-doc:: security/landlock/supervisor.h
+    :identifiers:
 
 Additional documentation
 ========================
