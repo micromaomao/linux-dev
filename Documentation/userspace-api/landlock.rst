@@ -412,6 +412,67 @@ which is a merger of their parent one (if any) with the new ruleset.
 
 Full working code can be found in `samples/landlock/sandboxer.c`_.
 
+Supervisor rulesets
+-------------------
+
+Starting with ABI version 13, Landlock supports supervisor rulesets, which
+allow a supervisor process to dynamically modify the rules affecting
+sandboxed processes in a domain created by the supervisor.  This is useful
+for implementing interactive sandboxing where the sandbox policy can be
+updated at runtime.
+
+A supervisor ruleset is created with the
+``LANDLOCK_CREATE_RULESET_SUPERVISOR`` flag:
+
+.. code-block:: c
+
+    supervisor_fd = landlock_create_ruleset(&ruleset_attr, sizeof(ruleset_attr),
+                                            LANDLOCK_CREATE_RULESET_SUPERVISOR);
+
+Rules are added to the supervisor ruleset using ``landlock_add_rule()``,
+and must be explicitly committed using the ``LANDLOCK_IOCTL_COMMIT`` ioctl.
+Any number of rules (including zero) may be added before a commit
+operation:
+
+.. code-block:: c
+
+    /* Add a rule, does not change the live policy */
+    landlock_add_rule(supervisor_fd, LANDLOCK_RULE_PATH_BENEATH,
+                      &path_beneath, 0);
+
+    /* Commit pending changes */
+    ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0);
+
+A supervisee ruleset can be obtained from a supervisor ruleset using the
+``LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET`` ioctl:
+
+.. code-block:: c
+
+    supervisee_fd = ioctl(supervisor_fd, LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+
+The supervisee ruleset is then enforced in the sandboxed process using
+``landlock_restrict_self()``.  After enforcement, the supervisor process
+can update the rules by adding new rules to the supervisor ruleset and
+committing them with ``LANDLOCK_IOCTL_COMMIT``.  The committed rules will
+automatically apply to all domains using that supervisor.
+
+.. warning::
+
+    The supervisor FD carries the ability to modify the restrictions for
+    the supervised domains, therefore the supervisor should ensure this FD
+    is not exposed to any untrusted code.  ``landlock_create_ruleset()``
+    returns an ``O_CLOEXEC`` FD by default, so such an FD will disappear
+    after an exec even if unclosed, but in any case, especially if
+    untrusted code is executed without an exec, the child process should
+    close the supervisor FD explicitly.
+
+Rules can also be added to the supervisee ruleset using
+``landlock_add_rule()`` normally, and rules added this way are applied to
+later ``landlock_restrict_self()`` calls.  These rules form the "static"
+part of the domain and cannot be removed dynamically later.
+
+Full working code can be found in `samples/landlock/supervisor_sandboxer.c`_.
+
 Good practices
 --------------
 
@@ -883,6 +944,12 @@ Enforcing a ruleset
 .. kernel-doc:: security/landlock/syscalls.c
     :identifiers: sys_landlock_restrict_self
 
+Supervisor operations
+---------------------
+
+.. kernel-doc:: include/uapi/linux/landlock.h
+    :doc: supervisor_ioctls
+
 Current limitations
 ===================
 
@@ -1097,6 +1164,14 @@ reassociation (:manpage:`setns(2)`) by namespace type (see
 :manpage:`namespaces(7)`).  Creation is covered even when it returns a file
 descriptor without reassociating the caller.
 
+Supervisor rulesets (ABI < 13)
+------------------------------
+
+Starting with the Landlock ABI version 13, it is possible to create
+supervisor rulesets using the ``LANDLOCK_CREATE_RULESET_SUPERVISOR`` flag.
+Supervisor rulesets enable dynamic modification of rules in a domain.  See
+`Supervisor rulesets`_ for more details.
+
 .. _kernel_support:
 
 Kernel support
@@ -1202,3 +1277,5 @@ Additional documentation
 .. Links
 .. _samples/landlock/sandboxer.c:
    https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/samples/landlock/sandboxer.c
+.. _samples/landlock/supervisor_sandboxer.c:
+   https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/samples/landlock/supervisor_sandboxer.c
