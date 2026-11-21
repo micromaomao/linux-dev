@@ -145,10 +145,21 @@ struct landlock_ruleset_attr {
  *     allowed_access in the passed in rule_attr.  When this flag is
  *     present, the caller is also allowed to pass in an empty
  *     allowed_access.
+ *
+ * %LANDLOCK_ADD_RULE_INTERSECT
+ *     Instead of adding to the existing access rights or quiet flag for a
+ *     rule, intersect the existing access rights or quiet flag with the
+ *     values specified by the caller.  If the intersection results in an
+ *     empty rule (i.e. no access rights and not quiet), the rule is
+ *     removed.
+ *
+ *     This can be used to remove rules or reduce access rights on
+ *     supervisor rulesets.
  */
 
 /* clang-format off */
 #define LANDLOCK_ADD_RULE_QUIET			(1U << 0)
+#define LANDLOCK_ADD_RULE_INTERSECT		(1U << 1)
 /* clang-format on */
 
 /**
