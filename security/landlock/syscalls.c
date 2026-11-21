@@ -882,7 +882,9 @@ SYSCALL_DEFINE4(landlock_add_rule, const int, ruleset_fd,
  * Return: 0 on success, or -errno on failure.  Possible returned errors are:
  *
  * - %EOPNOTSUPP: Landlock is supported by the kernel but disabled at boot time;
- * - %EINVAL: @flags contains an unknown bit.
+ * - %EINVAL: @flags contains an unknown bit;
+ * - %EINVAL: @ruleset_fd points to a supervisee fd that is already applied
+ *            to an earlier layer of the current domain;
  * - %EBADF: @ruleset_fd is not a file descriptor for the current thread;
  * - %EBADFD: @ruleset_fd is not a ruleset file descriptor;
  * - %EBADFD: @ruleset_fd is a supervisor ruleset;

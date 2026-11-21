@@ -24,6 +24,7 @@
 #include "access.h"
 #include "log.h"
 #include "ruleset.h"
+#include "supervisor.h"
 
 enum landlock_log_status {
 	/*
@@ -99,6 +100,14 @@ struct landlock_hierarchy {
 	 */
 	refcount_t usage;
 
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	/**
+	 * @supervisor: Owned supervisor reference for this layer, or NULL.
+	 * Set at creation and shared by all descendant domains.
+	 */
+	struct landlock_supervisor *supervisor;
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
 	/**
 	 * @log_status: Whether this domain should be logged or not.  Because
@@ -129,6 +138,13 @@ struct landlock_hierarchy {
 		 * %LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON.  Set to false by default.
 		 */
 		log_new_exec : 1;
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	/**
+	 * @has_supervisor: This node or an ancestor has a supervisor.  Used to
+	 * fast-path non-supervised access checks.
+	 */
+	u32 has_supervisor : 1;
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 	/**
 	 * @quiet_access: Bitmasks of access that should be quieted (i.e. not
 	 * logged) if the related object is marked as quiet.
@@ -194,6 +210,9 @@ static inline void landlock_put_hierarchy(struct landlock_hierarchy *hierarchy)
 
 		landlock_log_free_domain(hierarchy);
 		landlock_free_hierarchy_details(hierarchy);
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+		landlock_put_supervisor(hierarchy->supervisor);
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 		hierarchy = hierarchy->parent;
 		kfree(freeme);
 	}
