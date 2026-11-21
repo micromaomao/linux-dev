@@ -197,7 +197,7 @@ static void build_check_ruleset(void)
  *
  * When user space requests to add a new rule to a ruleset, @layers only
  * contains one entry and this entry is not assigned to any level.  In this
- * case, the new rule will extend @rules, similarly to a boolean OR between
+ * case, the new rule will extend @rules, similar to a boolean OR between
  * access rights.
  *
  * When merging a ruleset in a domain, or copying a domain, @layers will be
@@ -241,7 +241,11 @@ int landlock_store_rule(struct landlock_rules *const rules,
 			continue;
 		}
 
-		/* Only a single-level layer should match an existing rule. */
+		/*
+		 * If we match an existing rule, we either are extending a ruleset,
+		 * or we are merging a ruleset into a domain.  Either case, we
+		 * should only have a single layer to add.
+		 */
 		if (WARN_ON_ONCE(num_layers != 1))
 			return -EINVAL;
 
@@ -264,8 +268,9 @@ int landlock_store_rule(struct landlock_rules *const rules,
 			return -EINVAL;
 
 		/*
-		 * Intersects access rights when it is a merge between a
-		 * ruleset and a domain.
+		 * Add the new layer to the existing rule (effectively intersects
+		 * access rights) when it is a merge between a ruleset and a
+		 * domain.
 		 */
 		new_rule = create_rule(id, &this->layers, this->num_layers,
 				       &(*layers)[0]);
@@ -343,27 +348,111 @@ static void build_check_layer(void)
 	BUILD_BUG_ON(layer.access < LANDLOCK_MASK_ACCESS_FS);
 }
 
+/**
+ * intersect_rule - Intersects with a stored rule in place, removing it if
+ * it becomes empty.
+ *
+ * @ruleset: The ruleset to operate on.
+ * @id: The target rule to intersect.
+ * @access: Access mask to intersect with the existing rule.
+ * @quiet: If false, clears the quiet flag on the rule.
+ *
+ * @ruleset must be locked by the caller.
+ *
+ * Return: 0 on success, negative error code on failure.
+ */
+static int intersect_rule(struct landlock_ruleset *const ruleset,
+			  const struct landlock_id id,
+			  const access_mask_t access, const bool quiet)
+{
+	struct rb_root *root;
+	struct landlock_rule *rule;
+	access_mask_t handled;
+
+	might_sleep();
+	lockdep_assert_held(&ruleset->lock);
+
+	if (is_object_pointer(id.type) && WARN_ON_ONCE(!id.key.object))
+		return -ENOENT;
+
+	/*
+	 * Get the handled access for this ruleset so that we can remove empty
+	 * rules.  Empty rules do not necessarily have no access bits set,
+	 * instead the only access left are unhandled accesses (excluding
+	 * refer), because access masks in rules are absolute (i.e. ORed with
+	 * unhandled accesses when inserting them).
+	 */
+	switch (id.type) {
+	case LANDLOCK_KEY_INODE:
+		/*
+		 * No need to worry about refer here: If refer is unhandled, it is
+		 * not possible to insert rules with refer access in the first
+		 * place.
+		 */
+		handled = ruleset->layer.handled.fs;
+		break;
+#if IS_ENABLED(CONFIG_INET)
+	case LANDLOCK_KEY_NET_PORT:
+		handled = ruleset->layer.handled.net;
+		break;
+#endif /* IS_ENABLED(CONFIG_INET) */
+	default:
+		WARN_ON_ONCE(1);
+		return -EINVAL;
+	}
+
+	root = landlock_get_rule_root(&ruleset->rules, id.type);
+	if (IS_ERR(root))
+		return PTR_ERR(root);
+
+	/* We're going to modify *rule, so need a pointer to non-const */
+	rule = find_rule_in_tree(root, id);
+	if (!rule)
+		return 0;
+
+	if (WARN_ON_ONCE(rule->num_layers != 1 || rule->layers[0].level != 0))
+		return -EINVAL;
+
+	rule->layers[0].access &= access;
+	rule->layers[0].flags.quiet &= quiet;
+	if (!(rule->layers[0].access & handled) &&
+	    !rule->layers[0].flags.quiet) {
+		rb_erase(&rule->node, root);
+		free_rule(rule, id.type);
+		WARN_ON_ONCE(!ruleset->rules.num_rules);
+		ruleset->rules.num_rules--;
+	}
+	return 0;
+}
+
 /* @ruleset must be locked by the caller. */
 int landlock_insert_rule(struct landlock_ruleset *const ruleset,
 			 const struct landlock_id id,
 			 const access_mask_t access, const u32 flags)
 {
-	struct landlock_layer layers[] = { {
-		.access = access,
-		/*
-		 * When @level is zero, landlock_store_rule() extends @ruleset.
-		 */
-		.level = 0,
-		.flags = {
-			.quiet = !!(flags & LANDLOCK_ADD_RULE_QUIET),
-		},
-	} };
+	const bool quiet = !!(flags & LANDLOCK_ADD_RULE_QUIET);
 	int err;
 
 	build_check_layer();
 	lockdep_assert_held(&ruleset->lock);
-	err = landlock_store_rule(&ruleset->rules, id, &layers,
-				  ARRAY_SIZE(layers));
+	if (flags & LANDLOCK_ADD_RULE_INTERSECT) {
+		err = intersect_rule(ruleset, id, access, quiet);
+	} else {
+		struct landlock_layer layers[] = { {
+			.access = access,
+			/*
+			 * When @level is zero, landlock_store_rule() extends
+			 * @ruleset.
+			 */
+			.level = 0,
+			.flags = {
+				.quiet = quiet,
+			},
+		} };
+
+		err = landlock_store_rule(&ruleset->rules, id, &layers,
+					  ARRAY_SIZE(layers));
+	}
 
 #ifdef CONFIG_TRACEPOINTS
 	if (!err)
@@ -470,3 +559,252 @@ void landlock_put_ruleset(struct landlock_ruleset *const ruleset)
 	if (ruleset && refcount_dec_and_test(&ruleset->usage))
 		free_ruleset(ruleset);
 }
+
+#ifdef CONFIG_SECURITY_LANDLOCK_KUNIT_TEST
+
+#include <kunit/test.h>
+
+static void release_test_object(struct landlock_object *const object)
+	__releases(object->lock)
+{
+	spin_unlock(&object->lock);
+}
+
+static const struct landlock_object_underops test_underops = {
+	.release = release_test_object,
+};
+
+static void put_test_object(void *object)
+{
+	landlock_put_object(object);
+}
+
+static void put_test_ruleset(void *ruleset)
+{
+	landlock_put_ruleset(ruleset);
+}
+
+#define TEST_HANDLED_FS \
+	(LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
+#define TEST_UNHANDLED_FS          \
+	(LANDLOCK_MASK_ACCESS_FS & \
+	 ~(TEST_HANDLED_FS | _LANDLOCK_ACCESS_FS_INITIALLY_DENIED))
+
+struct intersect_fixture {
+	struct landlock_ruleset *ruleset;
+	struct landlock_object *obj1;
+	struct landlock_object *obj2;
+};
+
+static int intersect_test_init(struct kunit *const test)
+{
+	struct intersect_fixture *fix;
+
+	fix = kunit_kzalloc(test, sizeof(*fix), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fix);
+
+	fix->obj1 = landlock_create_object(&test_underops, test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fix->obj1);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, put_test_object,
+						  fix->obj1));
+
+	fix->obj2 = landlock_create_object(&test_underops, test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fix->obj2);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, put_test_object,
+						  fix->obj2));
+
+	fix->ruleset = landlock_create_ruleset(TEST_HANDLED_FS, 0, 0, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fix->ruleset);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, put_test_ruleset,
+						  fix->ruleset));
+
+	test->priv = fix;
+	return 0;
+}
+
+struct intersect_test_case {
+	const char *name;
+	access_mask_t initial_access;
+	bool initial_quiet;
+	bool intersect_existing_rule;
+	access_mask_t intersect_access;
+	bool intersect_quiet;
+	bool expect_deleted;
+	access_mask_t expect_access;
+	bool expect_quiet;
+};
+
+static const struct intersect_test_case intersect_cases[] = {
+	{
+		.name = "no_access_removed",
+		.initial_access = TEST_HANDLED_FS,
+		.intersect_existing_rule = true,
+		.intersect_access = TEST_HANDLED_FS,
+		.expect_deleted = false,
+		.expect_access = TEST_HANDLED_FS,
+	},
+	{
+		.name = "some_access_removed",
+		.initial_access = TEST_HANDLED_FS,
+		.intersect_existing_rule = true,
+		.intersect_access = LANDLOCK_ACCESS_FS_READ_FILE,
+		.expect_deleted = false,
+		.expect_access = LANDLOCK_ACCESS_FS_READ_FILE,
+	},
+	{
+		.name = "all_access_removed",
+		.initial_access = TEST_HANDLED_FS,
+		.intersect_existing_rule = true,
+		.intersect_access = 0,
+		.expect_deleted = true,
+	},
+	{
+		.name = "disjoint_access_removed",
+		.initial_access = LANDLOCK_ACCESS_FS_WRITE_FILE,
+		.intersect_existing_rule = true,
+		.intersect_access = LANDLOCK_ACCESS_FS_READ_FILE,
+		.expect_deleted = true,
+	},
+	{
+		.name = "disjoint_access_keep_quiet",
+		.initial_access = LANDLOCK_ACCESS_FS_WRITE_FILE,
+		.initial_quiet = true,
+		.intersect_existing_rule = true,
+		.intersect_access = LANDLOCK_ACCESS_FS_READ_FILE,
+		.intersect_quiet = true,
+		.expect_access = 0,
+		.expect_deleted = false,
+		.expect_quiet = true,
+	},
+	{
+		.name = "all_access_removed_keeps_quiet",
+		.initial_access = TEST_HANDLED_FS,
+		.initial_quiet = true,
+		.intersect_existing_rule = true,
+		.intersect_access = 0,
+		.intersect_quiet = true,
+		.expect_deleted = false,
+		.expect_access = 0,
+		.expect_quiet = true,
+	},
+	{
+		.name = "all_access_and_quiet_removed",
+		.initial_access = TEST_HANDLED_FS,
+		.initial_quiet = true,
+		.intersect_existing_rule = true,
+		.intersect_access = 0,
+		.intersect_quiet = false,
+		.expect_deleted = true,
+	},
+	{
+		.name = "intersect_non_quiet_keep_access",
+		.initial_access = TEST_HANDLED_FS,
+		.initial_quiet = false,
+		.intersect_existing_rule = true,
+		.intersect_access = TEST_HANDLED_FS,
+		.intersect_quiet = true,
+		.expect_deleted = false,
+		.expect_access = TEST_HANDLED_FS,
+	},
+	{
+		.name = "intersect_non_quiet_no_access",
+		.initial_access = TEST_HANDLED_FS,
+		.initial_quiet = false,
+		.intersect_existing_rule = true,
+		.intersect_access = 0,
+		.intersect_quiet = true,
+		.expect_deleted = true,
+	},
+	{
+		.name = "no_matching_rule",
+		.initial_access = TEST_HANDLED_FS,
+		.intersect_existing_rule = false,
+		.intersect_access = LANDLOCK_ACCESS_FS_READ_FILE,
+		.expect_deleted = false,
+		.expect_access = TEST_HANDLED_FS,
+	},
+};
+
+KUNIT_ARRAY_PARAM_DESC(intersect, intersect_cases, name);
+
+static void test_intersect_rule(struct kunit *const test)
+{
+	const struct intersect_test_case *const tc = test->param_value;
+	struct intersect_fixture *const fix = test->priv;
+	const struct landlock_id id1 = {
+		.type = LANDLOCK_KEY_INODE,
+		.key.object = fix->obj1,
+	};
+	const struct landlock_id id2 = {
+		.type = LANDLOCK_KEY_INODE,
+		.key.object = fix->obj2,
+	};
+	const struct landlock_rule *rule;
+	const u32 init_flags = tc->initial_quiet ? LANDLOCK_ADD_RULE_QUIET : 0;
+	const u32 int_flags =
+		LANDLOCK_ADD_RULE_INTERSECT |
+		(tc->intersect_quiet ? LANDLOCK_ADD_RULE_QUIET : 0);
+
+	/*
+	 * Insert rule on obj1 using absolute access masks (including unhandled
+	 * bits), matching landlock_append_fs_rule().
+	 */
+	scoped_guard(mutex, &fix->ruleset->lock) {
+		KUNIT_ASSERT_EQ(test, 0,
+				landlock_insert_rule(fix->ruleset, id1,
+						     tc->initial_access |
+							     TEST_UNHANDLED_FS,
+						     init_flags));
+		KUNIT_ASSERT_EQ(test, 1, fix->ruleset->rules.num_rules);
+		KUNIT_ASSERT_EQ(test, 2, refcount_read(&fix->obj1->usage));
+
+		KUNIT_ASSERT_EQ(test, 0,
+				landlock_insert_rule(
+					fix->ruleset,
+					tc->intersect_existing_rule ? id1 : id2,
+					tc->intersect_access |
+						TEST_UNHANDLED_FS,
+					int_flags));
+	}
+
+	KUNIT_EXPECT_PTR_EQ(test, NULL,
+			    landlock_find_rule(&fix->ruleset->rules, id2));
+	KUNIT_EXPECT_EQ(test, 1, refcount_read(&fix->obj2->usage));
+
+	rule = landlock_find_rule(&fix->ruleset->rules, id1);
+	if (tc->expect_deleted) {
+		KUNIT_EXPECT_PTR_EQ(test, NULL, rule);
+		KUNIT_EXPECT_TRUE(
+			test, RB_EMPTY_ROOT(&fix->ruleset->rules.root_inode));
+		KUNIT_EXPECT_EQ(test, 0, fix->ruleset->rules.num_rules);
+		KUNIT_EXPECT_EQ(test, 1, refcount_read(&fix->obj1->usage));
+	} else {
+		KUNIT_ASSERT_NOT_NULL(test, rule);
+		KUNIT_EXPECT_FALSE(
+			test, RB_EMPTY_ROOT(&fix->ruleset->rules.root_inode));
+		KUNIT_EXPECT_EQ(test, 1, fix->ruleset->rules.num_rules);
+		KUNIT_EXPECT_EQ(test, tc->expect_access | TEST_UNHANDLED_FS,
+				rule->layers[0].access);
+		KUNIT_EXPECT_EQ(test, tc->expect_quiet,
+				(bool)rule->layers[0].flags.quiet);
+		KUNIT_EXPECT_EQ(test, 2, refcount_read(&fix->obj1->usage));
+	}
+}
+
+static struct kunit_case ruleset_test_cases[] = {
+	KUNIT_CASE_PARAM(test_intersect_rule, intersect_gen_params),
+	{}
+};
+
+static struct kunit_suite ruleset_test_suite = {
+	.name = "landlock_ruleset",
+	.init = intersect_test_init,
+	.test_cases = ruleset_test_cases,
+};
+
+kunit_test_suite(ruleset_test_suite);
+
+#endif /* CONFIG_SECURITY_LANDLOCK_KUNIT_TEST */
