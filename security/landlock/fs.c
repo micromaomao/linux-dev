@@ -428,6 +428,9 @@ static bool unmask_layers_fs(const struct landlock_domain *const domain,
 		trace_landlock_check_rule_inode(domain, rule, access_request,
 						dentry);
 #ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	// todo: if this is checking for optional accesses at file open time,
+	// don't involve supervisor?  So that we don't "lock in" supervisor
+	// allowed optional accesses which may be taken away later.
 	if (!ret && cache)
 		ret = landlock_unmask_supervisor_layers(domain, id, masks, cache);
 #endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
@@ -2109,8 +2112,105 @@ static int hook_file_open(struct file *const file)
 	return -EACCES;
 }
 
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+/*
+ * check_supervisor_optional_access_recheck - Re-check supervisor rulesets
+ *                                            for optional access rights
+ *
+ * When an optional access right was denied at file open time, this helper
+ * re-checks if supervisor rulesets now allow the access using a full pathwalk.
+ * This is necessary because supervisor rules on parent directories (e.g., /bin)
+ * must apply to child files (e.g., /bin/sh).
+ *
+ * Using is_access_to_paths_allowed for the re-check ensures consistency with
+ * how regular access checks work and handles the pathwalk correctly.
+ *
+ * @file: The file being operated on
+ * @access_request: The optional access right being requested
+ * @out_deny_masks: If non-NULL, filled with deny_masks for audit logging
+ * @out_quiet_access: If non-NULL, filled with quiet accesses for audit
+ *
+ * Returns: true if supervisor rulesets now allow the access, false otherwise.
+ */
+// TODO: think of a better way to do this if possible that avoids another
+// path walk, although it might require essentially storeing the result of
+// the path walk as a landlock_object array in the landlock f_cred...
+// but even that is better since the semantic is consistent with what
+// happens in the non-supervisor case when the file is moved (permissions
+// are not changed even if the file changes parent)
+static bool check_supervisor_optional_access_recheck(
+	const struct file *const file, const access_mask_t access_request,
+	deny_masks_t *out_deny_masks, access_mask_t *out_quiet_access)
+{
+	const struct landlock_domain *domain =
+		landlock_cred(file->f_cred)->domain;
+	struct layer_masks layer_masks;
+	struct path path;
+	access_mask_t handled;
+	bool allowed;
+
+	if (!domain || !domain->hierarchy->has_supervisor)
+		return false;
+
+	/* Initialize layer masks for the optional access request */
+	handled = landlock_init_layer_masks(domain, access_request,
+					    &layer_masks, LANDLOCK_KEY_INODE);
+	if (!handled)
+		return true; /* Access not handled, so allowed */
+
+	/* Get the file's path for the pathwalk */
+	path = file->f_path;
+	path_get(&path);
+
+	/*
+	 * Re-check access using full pathwalk.  This will check both
+	 * supervisee rules and supervisor rules at each path component.
+	 */
+	struct path_access_check_data data = {
+		.domain = domain,
+		.path = &path,
+		.access_request_parent1 = handled,
+		.layer_masks_parent1 = &layer_masks,
+	};
+	allowed = check_paths_supervised(&data);
+
+	path_put(&path);
+
+	/*
+	 * Compute deny_masks and quiet_accesses for proper audit logging.
+	 * These reflect the current state after checking supervisor rules.
+	 */
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+	if (!allowed && (out_deny_masks || out_quiet_access)) {
+		deny_masks_t deny_masks = 0;
+		access_mask_t quiet_access = 0;
+
+		deny_masks =
+			landlock_get_deny_masks(_LANDLOCK_ACCESS_FS_OPTIONAL,
+						access_request, &layer_masks);
+		quiet_access = landlock_get_quiet_optional_accesses(
+			_LANDLOCK_ACCESS_FS_OPTIONAL, deny_masks, &layer_masks);
+
+		if (out_deny_masks)
+			*out_deny_masks = deny_masks;
+		if (out_quiet_access)
+			*out_quiet_access = quiet_access;
+	}
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+
+	return allowed;
+}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
 static int hook_file_truncate(struct file *const file)
 {
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+	/* Initialize from file, may be updated by supervisor check */
+	deny_masks_t deny_masks = landlock_file(file)->deny_masks;
+	access_mask_t quiet_access =
+		landlock_file(file)->quiet_optional_accesses;
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+
 	/*
 	 * Allows truncation if the truncate right was available at the time of
 	 * opening the file, to get a consistent access check as for read, write
@@ -2124,6 +2224,18 @@ static int hook_file_truncate(struct file *const file)
 	if (landlock_file(file)->allowed_access & LANDLOCK_ACCESS_FS_TRUNCATE)
 		return 0;
 
+	/*
+	 * Truncate was denied at open time.  Check if a supervisor ruleset
+	 * now allows it - this enables dynamic rule updates to take effect
+	 * for already-opened files.
+	 */
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (check_supervisor_optional_access_recheck(
+		    file, LANDLOCK_ACCESS_FS_TRUNCATE, &deny_masks,
+		    &quiet_access))
+		return 0;
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
 	landlock_log_denial(landlock_cred(file->f_cred), &(struct landlock_request) {
 		.type = LANDLOCK_REQUEST_FS_ACCESS,
 		.audit = {
@@ -2133,8 +2245,8 @@ static int hook_file_truncate(struct file *const file)
 		.all_existing_optional_access = _LANDLOCK_ACCESS_FS_OPTIONAL,
 		.access = LANDLOCK_ACCESS_FS_TRUNCATE,
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
-		.deny_masks = landlock_file(file)->deny_masks,
-		.quiet_optional_accesses = landlock_file(file)->quiet_optional_accesses,
+		.deny_masks = deny_masks,
+		.quiet_optional_accesses = quiet_access,
 #endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 	});
 	return -EACCES;
@@ -2144,6 +2256,12 @@ static int hook_file_ioctl_common(const struct file *const file,
 				  const unsigned int cmd, const bool is_compat)
 {
 	access_mask_t allowed_access = landlock_file(file)->allowed_access;
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+	/* Initialize from file, may be updated by supervisor check */
+	deny_masks_t deny_masks = landlock_file(file)->deny_masks;
+	access_mask_t quiet_access =
+		landlock_file(file)->quiet_optional_accesses;
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 
 	/*
 	 * It is the access rights at the time of opening the file which
@@ -2161,6 +2279,18 @@ static int hook_file_ioctl_common(const struct file *const file,
 				  is_masked_device_ioctl(cmd))
 		return 0;
 
+	/*
+	 * IOCTL was denied at open time.  Check if a supervisor ruleset
+	 * now allows it - this enables dynamic rule updates to take effect
+	 * for already-opened files.
+	 */
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (check_supervisor_optional_access_recheck(
+		    file, LANDLOCK_ACCESS_FS_IOCTL_DEV, &deny_masks,
+		    &quiet_access))
+		return 0;
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
 	landlock_log_denial(landlock_cred(file->f_cred), &(struct landlock_request) {
 		.type = LANDLOCK_REQUEST_FS_ACCESS,
 		.audit = {
@@ -2173,8 +2303,8 @@ static int hook_file_ioctl_common(const struct file *const file,
 		.all_existing_optional_access = _LANDLOCK_ACCESS_FS_OPTIONAL,
 		.access = LANDLOCK_ACCESS_FS_IOCTL_DEV,
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
-		.deny_masks = landlock_file(file)->deny_masks,
-		.quiet_optional_accesses = landlock_file(file)->quiet_optional_accesses,
+		.deny_masks = deny_masks,
+		.quiet_optional_accesses = quiet_access,
 #endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 	});
 	return -EACCES;
