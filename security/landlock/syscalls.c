@@ -631,13 +631,14 @@ static int add_rule_namespace(struct landlock_ruleset *const ruleset,
 	struct landlock_namespace_attr ns_attr;
 	access_mask_t mask;
 	u64 allowed_types, quiet_types;
+	const bool intersect = !!(flags & LANDLOCK_ADD_RULE_INTERSECT);
 	int ret;
 
 	/*
-	 * Namespace rules support no add-rule flags.  In particular,
-	 * LANDLOCK_ADD_RULE_QUIET is filesystem/network only.
+	 * LANDLOCK_ADD_RULE_QUIET is filesystem/network only; namespace rules
+	 * carry quiet_namespace_types in struct landlock_namespace_attr.
 	 */
-	if (flags)
+	if (flags & ~LANDLOCK_ADD_RULE_INTERSECT)
 		return -EINVAL;
 
 	/* Copies raw user space buffer. */
@@ -668,9 +669,11 @@ static int add_rule_namespace(struct landlock_ruleset *const ruleset,
 
 	/*
 	 * Informs about useless rule: neither allows nor quiets anything.  A
-	 * quiet-only rule (empty allowed set) is legal.
+	 * quiet-only rule (empty allowed set) or an intersect rule (which can
+	 * clear all bits) is legal.
 	 */
-	if (!ns_attr.allowed_namespace_types && !ns_attr.quiet_namespace_types)
+	if (!intersect && !ns_attr.allowed_namespace_types &&
+	    !ns_attr.quiet_namespace_types)
 		return -ENOMSG;
 
 	/*
@@ -716,13 +719,14 @@ static int add_rule_capability(struct landlock_ruleset *const ruleset,
 	struct landlock_capability_attr cap_attr;
 	access_mask_t mask;
 	u64 allowed_caps, quiet_caps;
+	const bool intersect = !!(flags & LANDLOCK_ADD_RULE_INTERSECT);
 	int ret;
 
 	/*
-	 * Capability rules support no add-rule flags.  In particular,
-	 * LANDLOCK_ADD_RULE_QUIET is filesystem/network only.
+	 * LANDLOCK_ADD_RULE_QUIET is filesystem/network only; capability rules
+	 * carry quiet_capabilities in struct landlock_capability_attr.
 	 */
-	if (flags)
+	if (flags & ~LANDLOCK_ADD_RULE_INTERSECT)
 		return -EINVAL;
 
 	/* Copies raw user space buffer. */
@@ -753,9 +757,11 @@ static int add_rule_capability(struct landlock_ruleset *const ruleset,
 
 	/*
 	 * Informs about useless rule: neither allows nor quiets anything.  A
-	 * quiet-only rule (empty allowed set) is legal.
+	 * quiet-only rule (empty allowed set) or an intersect rule (which can
+	 * clear all bits) is legal.
 	 */
-	if (!cap_attr.allowed_capabilities && !cap_attr.quiet_capabilities)
+	if (!intersect && !cap_attr.allowed_capabilities &&
+	    !cap_attr.quiet_capabilities)
 		return -ENOMSG;
 
 	/*
@@ -770,10 +776,21 @@ static int add_rule_capability(struct landlock_ruleset *const ruleset,
 	quiet_caps = cap_attr.quiet_capabilities & CAP_VALID_MASK;
 
 	mutex_lock(&ruleset->lock);
-	ruleset->layer.allowed.caps |= landlock_caps_to_bits(allowed_caps);
+	if (intersect) {
+		ruleset->layer.allowed.caps &=
+			landlock_caps_to_bits(allowed_caps);
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
-	ruleset->quiet_permission.caps |= landlock_caps_to_bits(quiet_caps);
+		ruleset->quiet_permission.caps &=
+			landlock_caps_to_bits(quiet_caps);
 #endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+	} else {
+		ruleset->layer.allowed.caps |=
+			landlock_caps_to_bits(allowed_caps);
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+		ruleset->quiet_permission.caps |=
+			landlock_caps_to_bits(quiet_caps);
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+	}
 #ifdef CONFIG_TRACEPOINTS
 	ruleset->version++;
 #endif /* CONFIG_TRACEPOINTS */
@@ -792,7 +809,10 @@ static int add_rule_capability(struct landlock_ruleset *const ruleset,
  *             %LANDLOCK_RULE_PATH_BENEATH, %LANDLOCK_RULE_NET_PORT,
  *             %LANDLOCK_RULE_NAMESPACE, or %LANDLOCK_RULE_CAPABILITY.
  * @rule_attr: Pointer to a rule (matching the @rule_type).
- * @flags: Must be 0 or %LANDLOCK_ADD_RULE_QUIET.
+ * @flags: Must be 0 or a combination of:
+ *
+ *         - %LANDLOCK_ADD_RULE_QUIET
+ *         - %LANDLOCK_ADD_RULE_INTERSECT
  *
  * This system call enables to define a new rule and add it to an existing
  * ruleset.
@@ -819,10 +839,12 @@ static int add_rule_capability(struct landlock_ruleset *const ruleset,
  *   0) and no flags;
  * - %ENOMSG: &landlock_namespace_attr.permissions is 0, or both
  *   &landlock_namespace_attr.allowed_namespace_types and
- *   &landlock_namespace_attr.quiet_namespace_types are 0;
+ *   &landlock_namespace_attr.quiet_namespace_types are 0 without
+ *   %LANDLOCK_ADD_RULE_INTERSECT;
  * - %ENOMSG: &landlock_capability_attr.permissions is 0, or both
  *   &landlock_capability_attr.allowed_capabilities and
- *   &landlock_capability_attr.quiet_capabilities are 0;
+ *   &landlock_capability_attr.quiet_capabilities are 0 without
+ *   %LANDLOCK_ADD_RULE_INTERSECT;
  * - %EBADF: @ruleset_fd is not a file descriptor for the current thread, or a
  *   member of @rule_attr is not a file descriptor as expected;
  * - %EBADFD: @ruleset_fd is not a ruleset file descriptor, or a member of
@@ -842,7 +864,10 @@ SYSCALL_DEFINE4(landlock_add_rule, const int, ruleset_fd,
 	if (!is_initialized())
 		return -EOPNOTSUPP;
 
-	if (flags && flags != LANDLOCK_ADD_RULE_QUIET)
+	const u32 valid_flags = LANDLOCK_ADD_RULE_QUIET |
+				LANDLOCK_ADD_RULE_INTERSECT;
+
+	if (flags & ~valid_flags)
 		return -EINVAL;
 
 	/* Gets and checks the ruleset. */

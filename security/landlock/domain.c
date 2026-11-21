@@ -274,7 +274,7 @@ static int merge_tree(struct landlock_domain *const dst,
 		layers[0].flags = walker_rule->layers[0].flags;
 
 		err = landlock_store_rule(&dst->rules, id, &layers,
-					  ARRAY_SIZE(layers));
+					  ARRAY_SIZE(layers), false);
 		if (err)
 			return err;
 	}

@@ -413,8 +413,8 @@ A supervisor ruleset is created with the
 
 Rules are added to the supervisor ruleset using ``landlock_add_rule()``,
 and must be explicitly committed using the ``LANDLOCK_IOCTL_COMMIT`` ioctl.
-Any number of rules (including zero) may be added before a commit
-operation:
+Any number of rules (including zero) may be added or removed (via
+``LANDLOCK_ADD_RULE_INTERSECT``) before a commit operation:
 
 .. code-block:: c
 
