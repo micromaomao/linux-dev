@@ -235,6 +235,10 @@ int landlock_copy_rules(struct landlock_rules *const dst,
 
 void landlock_free_rules(struct landlock_rules *const rules);
 
+const struct landlock_rule *
+landlock_find_rule(const struct landlock_rules *const rules,
+		  const struct landlock_id id);
+
 /**
  * landlock_get_rule_root - Get the root of a rule tree by key type
  *
