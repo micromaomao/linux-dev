@@ -1191,6 +1191,8 @@ static access_mask_t maybe_remove(const struct dentry *const dentry)
  * @mnt_root: Last directory to check.
  * @dir: Directory to start the walk from.
  * @layer_masks_dom: Where to store the collected accesses.
+ * @cache: Supervisor snapshots shared by all walks in this refer check,
+ *     or NULL for an unsupervised domain.
  *
  * This helper is useful to begin a path walk from the @dir directory to a
  * @mnt_root directory used as a mount point.  This mount point is the common
@@ -1211,7 +1213,8 @@ static access_mask_t maybe_remove(const struct dentry *const dentry)
 static bool collect_domain_accesses(const struct landlock_domain *const domain,
 				    const struct dentry *const mnt_root,
 				    struct dentry *dir,
-				    struct layer_masks *layer_masks_dom)
+				    struct layer_masks *layer_masks_dom,
+				    const struct supervisor_committed_cache *const cache)
 {
 	bool ret = false;
 	access_mask_t access_masked_dom;
@@ -1237,7 +1240,7 @@ static bool collect_domain_accesses(const struct landlock_domain *const domain,
 		/* Gets all layers allowing all domain accesses. */
 		if (get_inode_id(dir, &id) &&
 		    unmask_layers_fs(domain, id, access_masked_dom,
-				     layer_masks_dom, dir, NULL)) {
+				     layer_masks_dom, dir, cache)) {
 			/*
 			 * Stops when all handled accesses are allowed by at
 			 * least one rule in each layer.
@@ -1262,14 +1265,17 @@ static bool collect_domain_accesses(const struct landlock_domain *const domain,
 }
 
 /**
- * current_check_refer_path - Check if a rename or link action is allowed
+ * check_refer_path - Check if a rename or link action is allowed
  *
+ * @subject: Subject whose domain is checked.
  * @old_dentry: File or directory requested to be moved or linked.
  * @new_dir: Destination parent directory.
  * @new_dentry: Destination file or directory.
  * @removable: Sets to true if it is a rename operation.
  * @exchange: Sets to true if it is a rename operation with RENAME_EXCHANGE.
  * @whiteout: Sets to true if it is a rename operation with RENAME_WHITEOUT.
+ * @cache: Supervisor snapshots captured before either parent pathwalk, or
+ *     NULL for an unsupervised domain.
  *
  * Because of its unprivileged constraints, Landlock relies on file hierarchies
  * (and not only inodes) to tie access rights to files.  Being able to link or
@@ -1314,15 +1320,14 @@ static bool collect_domain_accesses(const struct landlock_domain *const domain,
  * access rights from @new_dir, or -EACCES if file removal or creation is
  * denied.
  */
-static int current_check_refer_path(struct dentry *const old_dentry,
-				    const struct path *const new_dir,
-				    struct dentry *const new_dentry,
-				    const bool removable, const bool exchange,
-				    const bool whiteout)
+static int check_refer_path(const struct landlock_cred_security *const subject,
+			    struct dentry *const old_dentry,
+			    const struct path *const new_dir,
+			    struct dentry *const new_dentry,
+			    const bool removable, const bool exchange,
+			    const bool whiteout,
+			    const struct supervisor_committed_cache *const cache)
 {
-	/* TODO: Share one supervisor snapshot across all refer pathwalks. */
-	const struct landlock_cred_security *const subject =
-		landlock_get_applicable_subject(current_cred(), any_fs, NULL);
 	bool allow_parent1, allow_parent2;
 	access_mask_t access_request_parent1, access_request_parent2;
 	struct path mnt_dir;
@@ -1331,9 +1336,6 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
 	struct landlock_request request1 = {}, request2 = {};
 #endif /* CONFIG_SECURITY_LANDLOCK_LOG */
-
-	if (!subject)
-		return 0;
 
 	if (unlikely(d_is_negative(old_dentry)))
 		return -ENOENT;
@@ -1374,6 +1376,9 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 			.path = new_dir,
 			.access_request_parent1 = access_request_parent1,
 			.layer_masks_parent1 = &layer_masks_parent1,
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+			.supervisor_cache = cache,
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
 			.log_request_parent1 = &request1,
 #endif /* CONFIG_SECURITY_LANDLOCK_LOG */
@@ -1407,10 +1412,10 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 	/* new_dir->dentry is equal to new_dentry->d_parent */
 	allow_parent1 = collect_domain_accesses(subject->domain, mnt_dir.dentry,
 						old_parent,
-						&layer_masks_parent1);
+						&layer_masks_parent1, cache);
 	allow_parent2 = collect_domain_accesses(subject->domain, mnt_dir.dentry,
 						new_dir->dentry,
-						&layer_masks_parent2);
+						&layer_masks_parent2, cache);
 	if (allow_parent1 && allow_parent2) {
 		dput(old_parent);
 		return 0;
@@ -1431,6 +1436,9 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 		.layer_masks_parent2 = &layer_masks_parent2,
 		.dentry_child1 = old_dentry,
 		.dentry_child2 = exchange ? new_dentry : NULL,
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+		.supervisor_cache = cache,
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
 		.log_request_parent1 = &request1,
 		.log_request_parent2 = &request2,
@@ -1468,6 +1476,50 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 	 * source or the destination.
 	 */
 	return -EXDEV;
+}
+
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+/* Keep one snapshot for both parent walks, child rules and common ancestry. */
+static noinline int
+check_refer_path_supervised(const struct landlock_cred_security *const subject,
+			    struct dentry *const old_dentry,
+			    const struct path *const new_dir,
+			    struct dentry *const new_dentry,
+			    const bool removable, const bool exchange,
+			    const bool whiteout)
+{
+	struct supervisor_committed_cache cache;
+	int err;
+
+	landlock_capture_supervisor_committed_cache(subject->domain, &cache);
+	err = check_refer_path(subject, old_dentry, new_dir, new_dentry,
+			       removable, exchange, whiteout, &cache);
+	landlock_release_supervisor_committed_cache(&cache);
+	return err;
+}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
+static int current_check_refer_path(struct dentry *const old_dentry,
+				    const struct path *const new_dir,
+				    struct dentry *const new_dentry,
+				    const bool removable, const bool exchange,
+				    const bool whiteout)
+{
+	const struct landlock_cred_security *const subject =
+		landlock_get_applicable_subject(current_cred(), any_fs, NULL);
+
+	if (!subject)
+		return 0;
+
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (subject->domain->hierarchy->has_supervisor)
+		return check_refer_path_supervised(subject, old_dentry, new_dir,
+						   new_dentry, removable,
+						   exchange, whiteout);
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
+	return check_refer_path(subject, old_dentry, new_dir, new_dentry,
+				removable, exchange, whiteout, NULL);
 }
 
 /* Inode hooks */
