@@ -40,6 +40,7 @@
 #include "ns.h"
 #include "ruleset.h"
 #include "setup.h"
+#include "supervisor.h"
 #include "tsync.h"
 
 #include <trace/events/landlock.h>
@@ -182,6 +183,132 @@ static const struct file_operations ruleset_fops = {
 	.write = fop_dummy_write,
 };
 
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+
+static long fop_supervisor_ioctl(struct file *filp, unsigned int cmd,
+				 unsigned long arg);
+
+static const struct file_operations supervisor_ruleset_fops = {
+	.release = fop_ruleset_release,
+	.read = fop_dummy_read,
+	.write = fop_dummy_write,
+	.unlocked_ioctl = fop_supervisor_ioctl,
+	/* We don't take pointer argument, so no need to compat_ioctl = compat_ptr_ioctl */
+	.compat_ioctl = fop_supervisor_ioctl,
+};
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
+/**
+ * trace_and_create_ruleset_fd - Emit the landlock_create_ruleset event for
+ *                               the given ruleset and install an anonymous
+ *                               FD for the ruleset.
+ *
+ * @ruleset: The ruleset to trace and install
+ * @is_supervisor: Whether the ruleset is a supervisor ruleset, in which
+ *                 case the fd installed will be a supervisor ruleset fd.
+ */
+static int trace_and_create_ruleset_fd(struct landlock_ruleset *ruleset,
+				       bool is_supervisor)
+{
+	/*
+	 * Emits before anon_inode_getfd() installs the file descriptor, while
+	 * the ruleset is still private to this thread: no lock is needed, and
+	 * the event cannot race a concurrent close() freeing the ruleset under
+	 * the tracepoint's BTF read.  This is the last point at which the
+	 * ruleset is guaranteed alive and unshared.
+	 */
+	trace_landlock_create_ruleset(ruleset);
+
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (is_supervisor) {
+		return anon_inode_getfd("[landlock-supervisor-ruleset]",
+					&supervisor_ruleset_fops, ruleset,
+					O_RDWR | O_CLOEXEC);
+	}
+#else
+	WARN_ON_ONCE(is_supervisor);
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
+	return anon_inode_getfd("[landlock-ruleset]", &ruleset_fops, ruleset,
+				O_RDWR | O_CLOEXEC);
+}
+
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+
+/**
+ * fop_supervisor_ioctl - Handle ioctl calls on supervisor rulesets
+ *
+ * @filp: The supervisor ruleset file.
+ * @cmd: The ioctl command, one of:
+ *       - LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET;
+ *       - LANDLOCK_IOCTL_COMMIT;
+ * @arg: The ioctl argument (flags, must be 0).
+ */
+static long fop_supervisor_ioctl(struct file *filp, unsigned int cmd,
+				 unsigned long arg)
+{
+	struct landlock_ruleset *supervisor_ruleset;
+	struct landlock_ruleset *supervisee_ruleset;
+	struct landlock_supervisor *supervisor;
+	int supervisee_fd;
+
+	if (cmd != LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET &&
+	    cmd != LANDLOCK_IOCTL_COMMIT)
+		return -ENOTTY;
+
+	/* flags argument must be 0 */
+	if (arg != 0)
+		return -EINVAL;
+
+	if (cmd == LANDLOCK_IOCTL_COMMIT) {
+		if (!(filp->f_mode & FMODE_CAN_WRITE))
+			return -EPERM;
+
+		return landlock_commit_supervisor(filp->private_data);
+	}
+
+	/* cmd == LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET */
+
+	if (!(filp->f_mode & FMODE_CAN_READ))
+		return -EINVAL;
+
+	supervisor_ruleset = filp->private_data;
+	if (WARN_ON_ONCE(!supervisor_ruleset) ||
+	    WARN_ON_ONCE(!supervisor_ruleset->supervisor))
+		return -EINVAL;
+
+	supervisor = supervisor_ruleset->supervisor;
+
+	/*
+	 * Create a new supervisee ruleset with the same handled and quieted
+	 * accesses as the supervisee ruleset.  Allowed and quieted permissions
+	 * are dynamically updatable and separate between the supervisee and
+	 * supervisor rulesets, and thus are not copied.
+	 */
+	supervisee_ruleset = landlock_create_ruleset(
+		supervisor_ruleset->layer.handled.fs,
+		supervisor_ruleset->layer.handled.net,
+		supervisor_ruleset->layer.handled.scope,
+		supervisor_ruleset->layer.handled.permissions);
+	if (IS_ERR(supervisee_ruleset))
+		return PTR_ERR(supervisee_ruleset);
+
+	/* Copy quiet masks. */
+	supervisee_ruleset->quiet_access = supervisor_ruleset->quiet_access;
+
+	/* Attach the supervisor to the supervisee ruleset */
+	landlock_get_supervisor(supervisor);
+	supervisee_ruleset->supervisor = supervisor;
+
+	/* Create a file descriptor for the supervisee ruleset */
+	supervisee_fd = trace_and_create_ruleset_fd(supervisee_ruleset, false);
+	if (supervisee_fd < 0)
+		landlock_put_ruleset(supervisee_ruleset);
+
+	return supervisee_fd;
+}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
 /*
  * The Landlock ABI version should be incremented for each new Landlock-related
  * user space visible change (e.g. Landlock syscalls).  This version should
@@ -191,7 +318,7 @@ static const struct file_operations ruleset_fops = {
  * If the change involves a fix that requires userspace awareness, also update
  * the errata documentation in Documentation/userspace-api/landlock.rst .
  */
-const int landlock_abi_version = 12;
+const int landlock_abi_version = 13;
 
 /**
  * sys_landlock_create_ruleset - Create a new ruleset
@@ -204,6 +331,7 @@ const int landlock_abi_version = 12;
  *
  *         - %LANDLOCK_CREATE_RULESET_VERSION
  *         - %LANDLOCK_CREATE_RULESET_ERRATA
+ *         - %LANDLOCK_CREATE_RULESET_SUPERVISOR
  *
  * This system call enables to create a new Landlock ruleset.
  *
@@ -216,6 +344,8 @@ const int landlock_abi_version = 12;
  * returned errors are:
  *
  * - %EOPNOTSUPP: Landlock is supported by the kernel but disabled at boot time;
+ * - %EOPNOTSUPP: LANDLOCK_CREATE_RULESET_SUPERVISOR is passed but Landlock
+ *   supervisor support is not enabled in the kernel;
  * - %EINVAL: unknown @flags, access, scope, or permission, or too small @size;
  * - %EINVAL: quiet_access_fs, quiet_access_net, or quiet_scoped is not a
  *   subset of the corresponding handled_access_fs, handled_access_net, or
@@ -234,6 +364,10 @@ SYSCALL_DEFINE3(landlock_create_ruleset,
 	struct landlock_ruleset_attr ruleset_attr;
 	struct landlock_ruleset *ruleset;
 	int err, ruleset_fd;
+	bool is_supervisor;
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	struct landlock_supervisor *supervisor = NULL;
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 
 	/* Build-time checks. */
 	build_check_abi();
@@ -241,18 +375,31 @@ SYSCALL_DEFINE3(landlock_create_ruleset,
 	if (!is_initialized())
 		return -EOPNOTSUPP;
 
-	if (flags) {
+	if (flags == LANDLOCK_CREATE_RULESET_VERSION) {
 		if (attr || size)
 			return -EINVAL;
-
-		if (flags == LANDLOCK_CREATE_RULESET_VERSION)
-			return landlock_abi_version;
-
-		if (flags == LANDLOCK_CREATE_RULESET_ERRATA)
-			return landlock_errata;
-
-		return -EINVAL;
+		return landlock_abi_version;
 	}
+
+	if (flags == LANDLOCK_CREATE_RULESET_ERRATA) {
+		if (attr || size)
+			return -EINVAL;
+		return landlock_errata;
+	}
+
+	/* For ruleset creation, any other flag is invalid */
+	if (flags & ~LANDLOCK_CREATE_RULESET_SUPERVISOR)
+		return -EINVAL;
+
+	is_supervisor = !!(flags & LANDLOCK_CREATE_RULESET_SUPERVISOR);
+
+#ifndef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (is_supervisor) {
+		pr_warn_once(
+			"Application requested supervisor support but this is not enabled in this kernel.");
+		return -EOPNOTSUPP;
+	}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 
 	/* Copies raw user space buffer. */
 	err = copy_min_struct_from_user(&ruleset_attr, sizeof(ruleset_attr),
@@ -308,18 +455,19 @@ SYSCALL_DEFINE3(landlock_create_ruleset,
 	ruleset->quiet_access.net = ruleset_attr.quiet_access_net;
 	ruleset->quiet_access.scope = ruleset_attr.quiet_scoped;
 
-	/*
-	 * Emits before anon_inode_getfd() installs the file descriptor, while
-	 * the ruleset is still private to this thread: no lock is needed, and
-	 * the event cannot race a concurrent close() freeing the ruleset under
-	 * the tracepoint's BTF read.  This is the last point at which the
-	 * ruleset is guaranteed alive and unshared.
-	 */
-	trace_landlock_create_ruleset(ruleset);
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	/* Create supervisor if requested */
+	if (is_supervisor) {
+		supervisor = landlock_create_supervisor();
+		if (IS_ERR(supervisor)) {
+			landlock_put_ruleset(ruleset);
+			return PTR_ERR(supervisor);
+		}
+		ruleset->supervisor = supervisor;
+	}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 
-	/* Creates anonymous FD referring to the ruleset. */
-	ruleset_fd = anon_inode_getfd("[landlock-ruleset]", &ruleset_fops,
-				      ruleset, O_RDWR | O_CLOEXEC);
+	ruleset_fd = trace_and_create_ruleset_fd(ruleset, is_supervisor);
 	if (ruleset_fd < 0)
 		landlock_put_ruleset(ruleset);
 	return ruleset_fd;
@@ -328,19 +476,36 @@ SYSCALL_DEFINE3(landlock_create_ruleset,
 /*
  * Returns an owned ruleset from a FD. It is thus needed to call
  * landlock_put_ruleset() on the return value.
+ *
+ * By default, this function accepts both supervisor and supervisee
+ * rulesets (both reference a ruleset, and rules can be added to each end
+ * separately).  A caller that wants to only allow one type of ruleset can
+ * pass in the expected struct file_operations.  If expected_fd_type is not
+ * NULL, a mismatched FD type is rejected with -EBADFD.
  */
-static struct landlock_ruleset *get_ruleset_from_fd(const int fd,
-						    const fmode_t mode)
+static struct landlock_ruleset *
+get_ruleset_from_fd(const int fd, const fmode_t mode,
+		    const struct file_operations *const expected_fd_type)
 {
 	CLASS(fd, ruleset_f)(fd);
 	struct landlock_ruleset *ruleset;
+	const struct file_operations *f_op;
 
 	if (fd_empty(ruleset_f))
 		return ERR_PTR(-EBADF);
 
-	/* Checks FD type and access right. */
-	if (fd_file(ruleset_f)->f_op != &ruleset_fops)
+	f_op = fd_file(ruleset_f)->f_op;
+	/* Check fd type */
+	if (f_op != &ruleset_fops
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	    && f_op != &supervisor_ruleset_fops
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+	)
 		return ERR_PTR(-EBADFD);
+	if (expected_fd_type && f_op != expected_fd_type)
+		return ERR_PTR(-EBADFD);
+
+	/* Check access */
 	if (!(fd_file(ruleset_f)->f_mode & mode))
 		return ERR_PTR(-EPERM);
 	ruleset = fd_file(ruleset_f)->private_data;
@@ -466,13 +631,14 @@ static int add_rule_namespace(struct landlock_ruleset *const ruleset,
 	struct landlock_namespace_attr ns_attr;
 	access_mask_t mask;
 	u64 allowed_types, quiet_types;
+	const bool intersect = !!(flags & LANDLOCK_ADD_RULE_INTERSECT);
 	int ret;
 
 	/*
-	 * Namespace rules support no add-rule flags.  In particular,
-	 * LANDLOCK_ADD_RULE_QUIET is filesystem/network only.
+	 * LANDLOCK_ADD_RULE_QUIET is filesystem/network only; namespace rules
+	 * carry quiet_namespace_types in struct landlock_namespace_attr.
 	 */
-	if (flags)
+	if (flags & ~LANDLOCK_ADD_RULE_INTERSECT)
 		return -EINVAL;
 
 	/* Copies raw user space buffer. */
@@ -503,9 +669,11 @@ static int add_rule_namespace(struct landlock_ruleset *const ruleset,
 
 	/*
 	 * Informs about useless rule: neither allows nor quiets anything.  A
-	 * quiet-only rule (empty allowed set) is legal.
+	 * quiet-only rule (empty allowed set) or an intersect rule (which can
+	 * clear all bits) is legal.
 	 */
-	if (!ns_attr.allowed_namespace_types && !ns_attr.quiet_namespace_types)
+	if (!intersect && !ns_attr.allowed_namespace_types &&
+	    !ns_attr.quiet_namespace_types)
 		return -ENOMSG;
 
 	/*
@@ -520,12 +688,21 @@ static int add_rule_namespace(struct landlock_ruleset *const ruleset,
 	quiet_types = ns_attr.quiet_namespace_types & CLONE_NS_ALL;
 
 	mutex_lock(&ruleset->lock);
-	ruleset->layer.allowed.ns_types |=
-		landlock_ns_types_to_bits(allowed_types);
+	if (intersect) {
+		ruleset->layer.allowed.ns_types &=
+			landlock_ns_types_to_bits(allowed_types);
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
-	ruleset->quiet_permission.ns_types |=
-		landlock_ns_types_to_bits(quiet_types);
+		ruleset->quiet_permission.ns_types &=
+			landlock_ns_types_to_bits(quiet_types);
 #endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+	} else {
+		ruleset->layer.allowed.ns_types |=
+			landlock_ns_types_to_bits(allowed_types);
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+		ruleset->quiet_permission.ns_types |=
+			landlock_ns_types_to_bits(quiet_types);
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+	}
 #ifdef CONFIG_TRACEPOINTS
 	ruleset->version++;
 #endif /* CONFIG_TRACEPOINTS */
@@ -542,13 +719,14 @@ static int add_rule_capability(struct landlock_ruleset *const ruleset,
 	struct landlock_capability_attr cap_attr;
 	access_mask_t mask;
 	u64 allowed_caps, quiet_caps;
+	const bool intersect = !!(flags & LANDLOCK_ADD_RULE_INTERSECT);
 	int ret;
 
 	/*
-	 * Capability rules support no add-rule flags.  In particular,
-	 * LANDLOCK_ADD_RULE_QUIET is filesystem/network only.
+	 * LANDLOCK_ADD_RULE_QUIET is filesystem/network only; capability rules
+	 * carry quiet_capabilities in struct landlock_capability_attr.
 	 */
-	if (flags)
+	if (flags & ~LANDLOCK_ADD_RULE_INTERSECT)
 		return -EINVAL;
 
 	/* Copies raw user space buffer. */
@@ -579,9 +757,11 @@ static int add_rule_capability(struct landlock_ruleset *const ruleset,
 
 	/*
 	 * Informs about useless rule: neither allows nor quiets anything.  A
-	 * quiet-only rule (empty allowed set) is legal.
+	 * quiet-only rule (empty allowed set) or an intersect rule (which can
+	 * clear all bits) is legal.
 	 */
-	if (!cap_attr.allowed_capabilities && !cap_attr.quiet_capabilities)
+	if (!intersect && !cap_attr.allowed_capabilities &&
+	    !cap_attr.quiet_capabilities)
 		return -ENOMSG;
 
 	/*
@@ -596,10 +776,21 @@ static int add_rule_capability(struct landlock_ruleset *const ruleset,
 	quiet_caps = cap_attr.quiet_capabilities & CAP_VALID_MASK;
 
 	mutex_lock(&ruleset->lock);
-	ruleset->layer.allowed.caps |= landlock_caps_to_bits(allowed_caps);
+	if (intersect) {
+		ruleset->layer.allowed.caps &=
+			landlock_caps_to_bits(allowed_caps);
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
-	ruleset->quiet_permission.caps |= landlock_caps_to_bits(quiet_caps);
+		ruleset->quiet_permission.caps &=
+			landlock_caps_to_bits(quiet_caps);
 #endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+	} else {
+		ruleset->layer.allowed.caps |=
+			landlock_caps_to_bits(allowed_caps);
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+		ruleset->quiet_permission.caps |=
+			landlock_caps_to_bits(quiet_caps);
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+	}
 #ifdef CONFIG_TRACEPOINTS
 	ruleset->version++;
 #endif /* CONFIG_TRACEPOINTS */
@@ -618,7 +809,10 @@ static int add_rule_capability(struct landlock_ruleset *const ruleset,
  *             %LANDLOCK_RULE_PATH_BENEATH, %LANDLOCK_RULE_NET_PORT,
  *             %LANDLOCK_RULE_NAMESPACE, or %LANDLOCK_RULE_CAPABILITY.
  * @rule_attr: Pointer to a rule (matching the @rule_type).
- * @flags: Must be 0 or %LANDLOCK_ADD_RULE_QUIET.
+ * @flags: Must be 0 or a combination of:
+ *
+ *         - %LANDLOCK_ADD_RULE_QUIET
+ *         - %LANDLOCK_ADD_RULE_INTERSECT
  *
  * This system call enables to define a new rule and add it to an existing
  * ruleset.
@@ -645,10 +839,12 @@ static int add_rule_capability(struct landlock_ruleset *const ruleset,
  *   0) and no flags;
  * - %ENOMSG: &landlock_namespace_attr.permissions is 0, or both
  *   &landlock_namespace_attr.allowed_namespace_types and
- *   &landlock_namespace_attr.quiet_namespace_types are 0;
+ *   &landlock_namespace_attr.quiet_namespace_types are 0 without
+ *   %LANDLOCK_ADD_RULE_INTERSECT;
  * - %ENOMSG: &landlock_capability_attr.permissions is 0, or both
  *   &landlock_capability_attr.allowed_capabilities and
- *   &landlock_capability_attr.quiet_capabilities are 0;
+ *   &landlock_capability_attr.quiet_capabilities are 0 without
+ *   %LANDLOCK_ADD_RULE_INTERSECT;
  * - %EBADF: @ruleset_fd is not a file descriptor for the current thread, or a
  *   member of @rule_attr is not a file descriptor as expected;
  * - %EBADFD: @ruleset_fd is not a ruleset file descriptor, or a member of
@@ -668,11 +864,14 @@ SYSCALL_DEFINE4(landlock_add_rule, const int, ruleset_fd,
 	if (!is_initialized())
 		return -EOPNOTSUPP;
 
-	if (flags && flags != LANDLOCK_ADD_RULE_QUIET)
+	const u32 valid_flags = LANDLOCK_ADD_RULE_QUIET |
+				LANDLOCK_ADD_RULE_INTERSECT;
+
+	if (flags & ~valid_flags)
 		return -EINVAL;
 
 	/* Gets and checks the ruleset. */
-	ruleset = get_ruleset_from_fd(ruleset_fd, FMODE_CAN_WRITE);
+	ruleset = get_ruleset_from_fd(ruleset_fd, FMODE_CAN_WRITE, NULL);
 	if (IS_ERR(ruleset))
 		return PTR_ERR(ruleset);
 
@@ -717,9 +916,12 @@ SYSCALL_DEFINE4(landlock_add_rule, const int, ruleset_fd,
  * Return: 0 on success, or -errno on failure.  Possible returned errors are:
  *
  * - %EOPNOTSUPP: Landlock is supported by the kernel but disabled at boot time;
- * - %EINVAL: @flags contains an unknown bit.
+ * - %EINVAL: @flags contains an unknown bit;
+ * - %EINVAL: @ruleset_fd points to a supervisee fd that is already applied
+ *            to an earlier layer of the current domain;
  * - %EBADF: @ruleset_fd is not a file descriptor for the current thread;
  * - %EBADFD: @ruleset_fd is not a ruleset file descriptor;
+ * - %EBADFD: @ruleset_fd is a supervisor ruleset;
  * - %EPERM: @ruleset_fd has no read access to the underlying ruleset, or
  *   %LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS is not set while the current thread
  *   is not running with no_new_privs and doesn't have %CAP_SYS_ADMIN in its
@@ -775,7 +977,8 @@ SYSCALL_DEFINE2(landlock_restrict_self, const int, ruleset_fd, const __u32,
 	      (flags & ~LANDLOCK_RESTRICT_SELF_TSYNC) ==
 		      LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF)) {
 		/* Gets and checks the ruleset. */
-		ruleset = get_ruleset_from_fd(ruleset_fd, FMODE_CAN_READ);
+		ruleset = get_ruleset_from_fd(ruleset_fd, FMODE_CAN_READ,
+					      &ruleset_fops);
 		if (IS_ERR(ruleset))
 			return PTR_ERR(ruleset);
 	}

@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/wait.h>
@@ -1466,6 +1467,344 @@ TEST_F(cap_audit, noaudit_probe_not_logged)
 	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
 	EXPECT_EQ(0, records.access);
 	EXPECT_EQ(0, records.domain);
+}
+
+static int add_cap_rule_flags(int ruleset_fd, __u64 allowed, __u64 quiet,
+			      __u32 flags)
+{
+	const struct landlock_capability_attr attr = {
+		.permissions = LANDLOCK_PERMISSION_CAPABILITY_USE,
+		.allowed_capabilities = allowed,
+		.quiet_capabilities = quiet,
+	};
+
+	return landlock_add_rule(ruleset_fd, LANDLOCK_RULE_CAPABILITY, &attr,
+				 flags);
+}
+
+TEST(cap_intersect_rules)
+{
+	int ruleset_fd;
+
+	disable_caps(_metadata);
+
+	/* Isolate successful sethostname() calls. */
+	set_cap(_metadata, CAP_SYS_ADMIN);
+	ASSERT_EQ(0, unshare(CLONE_NEWUTS));
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+
+	/*
+	 * Layer 1: grant SYS_CHROOT | SYS_ADMIN, then partially intersect with
+	 * SYS_CHROOT | SETPCAP.
+	 */
+	ruleset_fd = create_cap_ruleset();
+	ASSERT_LE(0, ruleset_fd);
+	ASSERT_EQ(0, add_cap_rule_full(ruleset_fd,
+				       (1ULL << CAP_SYS_CHROOT) |
+					       (1ULL << CAP_SYS_ADMIN),
+				       0));
+	ASSERT_EQ(0, add_cap_rule_flags(ruleset_fd,
+					(1ULL << CAP_SYS_CHROOT) |
+						(1ULL << CAP_SETPCAP),
+					0, LANDLOCK_ADD_RULE_INTERSECT));
+	enforce_ruleset(_metadata, ruleset_fd);
+	ASSERT_EQ(0, close(ruleset_fd));
+
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(0, chroot("/"));
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+
+	set_cap(_metadata, CAP_SYS_ADMIN);
+	EXPECT_EQ(-1, sethostname("test", 4));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+
+	set_cap(_metadata, CAP_SETPCAP);
+	EXPECT_EQ(-1, add_inheritable_cap(CAP_NET_RAW));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SETPCAP);
+
+	/* Layer 2: grant SYS_CHROOT, then intersect with 0 to clear it. */
+	ruleset_fd = create_cap_ruleset();
+	ASSERT_LE(0, ruleset_fd);
+	ASSERT_EQ(0, add_cap_rule(ruleset_fd, CAP_SYS_CHROOT));
+	ASSERT_EQ(0, add_cap_rule_flags(ruleset_fd, 0, 0,
+					LANDLOCK_ADD_RULE_INTERSECT));
+	enforce_ruleset(_metadata, ruleset_fd);
+	ASSERT_EQ(0, close(ruleset_fd));
+
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(-1, chroot("/"));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+}
+
+FIXTURE(supervisor_cap)
+{
+	int sup1_fd;
+	int sup2_fd;
+};
+
+FIXTURE_VARIANT(supervisor_cap)
+{
+	bool two_supervisors;
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_cap, one_supervisor) {
+	/* clang-format on */
+	.two_supervisors = false,
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_cap, two_supervisors) {
+	/* clang-format on */
+	.two_supervisors = true,
+};
+
+FIXTURE_SETUP(supervisor_cap)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_permissions = LANDLOCK_PERMISSION_CAPABILITY_USE,
+	};
+	int supervisee_fd;
+
+	disable_caps(_metadata);
+	self->sup1_fd = -1;
+	self->sup2_fd = -1;
+
+	/* Isolate successful sethostname() calls. */
+	set_cap(_metadata, CAP_SYS_ADMIN);
+	ASSERT_EQ(0, unshare(CLONE_NEWUTS));
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+
+	self->sup1_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (self->sup1_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, self->sup1_fd);
+
+	supervisee_fd = ioctl(self->sup1_fd,
+			      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, supervisee_fd);
+	ASSERT_EQ(0, add_cap_rule(supervisee_fd, CAP_SETPCAP));
+	enforce_ruleset(_metadata, supervisee_fd);
+	ASSERT_EQ(0, close(supervisee_fd));
+
+	if (variant->two_supervisors) {
+		int plain_fd;
+
+		/* Unsupervised middle layer allowing all tested caps. */
+		plain_fd = create_cap_ruleset();
+		ASSERT_LE(0, plain_fd);
+		ASSERT_EQ(0, add_cap_rule_full(
+				     plain_fd,
+				     (1ULL << CAP_SETPCAP) |
+					     (1ULL << CAP_SYS_CHROOT) |
+					     (1ULL << CAP_SYS_ADMIN),
+				     0));
+		enforce_ruleset(_metadata, plain_fd);
+		ASSERT_EQ(0, close(plain_fd));
+
+		self->sup2_fd = landlock_create_ruleset(
+			&attr, sizeof(attr),
+			LANDLOCK_CREATE_RULESET_SUPERVISOR);
+		ASSERT_LE(0, self->sup2_fd);
+
+		supervisee_fd = ioctl(self->sup2_fd,
+				      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+		ASSERT_LE(0, supervisee_fd);
+		ASSERT_EQ(0, add_cap_rule(supervisee_fd, CAP_SETPCAP));
+		enforce_ruleset(_metadata, supervisee_fd);
+		ASSERT_EQ(0, close(supervisee_fd));
+	}
+}
+
+FIXTURE_TEARDOWN(supervisor_cap)
+{
+	if (self->sup2_fd >= 0)
+		EXPECT_EQ(0, close(self->sup2_fd));
+	if (self->sup1_fd >= 0)
+		EXPECT_EQ(0, close(self->sup1_fd));
+}
+
+TEST_F(supervisor_cap, dynamic_and_intersect)
+{
+	const __u64 dynamic_caps = (1ULL << CAP_SYS_CHROOT) |
+				   (1ULL << CAP_SYS_ADMIN);
+
+	/* Dynamic capabilities start denied. */
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(-1, chroot("/"));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+
+	set_cap(_metadata, CAP_SYS_ADMIN);
+	EXPECT_EQ(-1, sethostname("test", 4));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+
+	/* Adding to sup1 without commit must not take effect yet. */
+	ASSERT_EQ(0, add_cap_rule_full(self->sup1_fd, dynamic_caps, 0));
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(-1, chroot("/"));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+
+	/* Commit sup1. */
+	ASSERT_EQ(0, ioctl(self->sup1_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	if (variant->two_supervisors) {
+		/* sup2 has not granted the caps yet. */
+		set_cap(_metadata, CAP_SYS_CHROOT);
+		EXPECT_EQ(-1, chroot("/"));
+		EXPECT_EQ(EPERM, errno);
+		clear_cap(_metadata, CAP_SYS_CHROOT);
+
+		ASSERT_EQ(0, add_cap_rule_full(self->sup2_fd, dynamic_caps, 0));
+		set_cap(_metadata, CAP_SYS_CHROOT);
+		EXPECT_EQ(-1, chroot("/"));
+		EXPECT_EQ(EPERM, errno);
+		clear_cap(_metadata, CAP_SYS_CHROOT);
+
+		ASSERT_EQ(0, ioctl(self->sup2_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	}
+
+	/* Both dynamic capabilities are now allowed. */
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(0, chroot("/"));
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+
+	set_cap(_metadata, CAP_SYS_ADMIN);
+	EXPECT_EQ(0, sethostname("test", 4));
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+
+	/* Intersect sup1 to keep only CAP_SYS_CHROOT; takes effect on commit. */
+	ASSERT_EQ(0, add_cap_rule_flags(self->sup1_fd, 1ULL << CAP_SYS_CHROOT,
+					0, LANDLOCK_ADD_RULE_INTERSECT));
+	set_cap(_metadata, CAP_SYS_ADMIN);
+	EXPECT_EQ(0, sethostname("test", 4));
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+
+	ASSERT_EQ(0, ioctl(self->sup1_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(0, chroot("/"));
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+
+	set_cap(_metadata, CAP_SYS_ADMIN);
+	EXPECT_EQ(-1, sethostname("test", 4));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+
+	/* Intersect sup1 to empty clears all dynamic grants; static stays. */
+	ASSERT_EQ(0, add_cap_rule_flags(self->sup1_fd, 0, 0,
+					LANDLOCK_ADD_RULE_INTERSECT));
+	ASSERT_EQ(0, ioctl(self->sup1_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(-1, chroot("/"));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+
+	set_cap(_metadata, CAP_SETPCAP);
+	EXPECT_EQ(0, add_inheritable_cap(CAP_NET_RAW));
+	clear_cap(_metadata, CAP_SETPCAP);
+}
+
+TEST_F(cap_audit, supervisor_quiet)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_permissions = LANDLOCK_PERMISSION_CAPABILITY_USE,
+	};
+	struct audit_records records = {};
+	int supervisor_fd, supervisee_fd;
+
+	supervisor_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (supervisor_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, supervisor_fd);
+
+	supervisee_fd = ioctl(supervisor_fd,
+			      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, supervisee_fd);
+	/* Allow CAP_AUDIT_CONTROL for teardown; quiet CAP_SETPCAP statically. */
+	ASSERT_EQ(0, add_cap_rule_full(supervisee_fd, 1ULL << CAP_AUDIT_CONTROL,
+				       1ULL << CAP_SETPCAP));
+	enforce_ruleset(_metadata, supervisee_fd);
+	ASSERT_EQ(0, close(supervisee_fd));
+
+	/* Supervisee quiet suppresses CAP_SETPCAP immediately. */
+	set_cap(_metadata, CAP_SETPCAP);
+	EXPECT_EQ(-1, add_inheritable_cap(CAP_NET_RAW));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SETPCAP);
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Unquieted CAP_SYS_CHROOT denial is logged. */
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(-1, chroot("/"));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(0, matches_log_cap(self->audit_fd, CAP_SYS_CHROOT));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Adding supervisor quiet rule without commit must not quiet yet. */
+	ASSERT_EQ(0, add_cap_rule_full(supervisor_fd, 0,
+				       1ULL << CAP_SYS_CHROOT));
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(-1, chroot("/"));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(0, matches_log_cap(self->audit_fd, CAP_SYS_CHROOT));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* After commit, CAP_SYS_CHROOT is quieted while CAP_SYS_ADMIN is logged. */
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(-1, chroot("/"));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	set_cap(_metadata, CAP_SYS_ADMIN);
+	EXPECT_EQ(-1, sethostname("test", 4));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+	EXPECT_EQ(0, matches_log_cap(self->audit_fd, CAP_SYS_ADMIN));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Intersect without quiet clears supervisor quiet on commit. */
+	ASSERT_EQ(0, add_cap_rule_flags(supervisor_fd, 0, 0,
+					LANDLOCK_ADD_RULE_INTERSECT));
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(-1, chroot("/"));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(-1, chroot("/"));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(0, matches_log_cap(self->audit_fd, CAP_SYS_CHROOT));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Supervisee quiet for CAP_SETPCAP still applies. */
+	set_cap(_metadata, CAP_SETPCAP);
+	EXPECT_EQ(-1, add_inheritable_cap(CAP_NET_RAW));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SETPCAP);
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	ASSERT_EQ(0, close(supervisor_fd));
 }
 
 /* Trace tests */

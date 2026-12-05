@@ -159,6 +159,8 @@ struct landlock_ruleset {
 	/**
 	 * @lock: Protects against concurrent modifications of @rules, if @usage
 	 * is greater than zero.
+	 *
+	 * For a supervisor ruleset, this also synchronizes committing of rules.
 	 */
 	struct mutex lock;
 	/**
@@ -200,6 +202,14 @@ struct landlock_ruleset {
 	 * @layer: Access configuration for this ruleset's single mutable layer.
 	 */
 	struct layer_config layer;
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	/**
+	 * @supervisor: Pointer to the shared supervisor struct for mutable
+	 * domains.  This is set for both the supervisor and supervisee
+	 * rulesets.
+	 */
+	struct landlock_supervisor *supervisor;
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 };
 
 struct landlock_ruleset *landlock_create_ruleset(
@@ -218,9 +228,16 @@ int landlock_insert_rule(struct landlock_ruleset *const ruleset,
 int landlock_store_rule(struct landlock_rules *const rules,
 			const struct landlock_id id,
 			const struct landlock_layer (*layers)[],
-			const size_t num_layers);
+			const size_t num_layers, bool intersect);
+
+int landlock_copy_rules(struct landlock_rules *const dst,
+			struct landlock_rules *const src);
 
 void landlock_free_rules(struct landlock_rules *const rules);
+
+const struct landlock_rule *
+landlock_find_rule(const struct landlock_rules *const rules,
+		  const struct landlock_id id);
 
 /**
  * landlock_get_rule_root - Get the root of a rule tree by key type

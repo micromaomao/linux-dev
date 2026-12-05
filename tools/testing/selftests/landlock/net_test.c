@@ -15,6 +15,7 @@
 #include <sched.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -2508,6 +2509,68 @@ TEST_F(ipv4_tcp, port_endianness)
 	test_bind_and_connect(_metadata, &self->srv1, false, false);
 }
 
+TEST_F(ipv4_tcp, intersect_rules)
+{
+	const struct landlock_ruleset_attr ruleset_attr = {
+		.handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP |
+				      LANDLOCK_ACCESS_NET_CONNECT_TCP,
+	};
+	const struct landlock_net_port_attr both_p0 = {
+		.allowed_access = LANDLOCK_ACCESS_NET_BIND_TCP |
+				  LANDLOCK_ACCESS_NET_CONNECT_TCP,
+		.port = self->srv0.port,
+	};
+	const struct landlock_net_port_attr both_p1 = {
+		.allowed_access = LANDLOCK_ACCESS_NET_BIND_TCP |
+				  LANDLOCK_ACCESS_NET_CONNECT_TCP,
+		.port = self->srv1.port,
+	};
+	const struct landlock_net_port_attr unhandled = {
+		.allowed_access = LANDLOCK_ACCESS_NET_BIND_UDP,
+		.port = self->srv0.port,
+	};
+	const struct landlock_net_port_attr keep_bind_p0 = {
+		.allowed_access = LANDLOCK_ACCESS_NET_BIND_TCP,
+		.port = self->srv0.port,
+	};
+	const struct landlock_net_port_attr clear_p1 = {
+		.allowed_access = 0,
+		.port = self->srv1.port,
+	};
+	int ruleset_fd;
+
+	ruleset_fd =
+		landlock_create_ruleset(&ruleset_attr, sizeof(ruleset_attr), 0);
+	ASSERT_LE(0, ruleset_fd);
+
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT,
+				       &both_p0, 0));
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT,
+				       &both_p1, 0));
+
+	/* Intersecting with an unhandled access right must fail with EINVAL. */
+	EXPECT_EQ(-1, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT,
+					&unhandled,
+					LANDLOCK_ADD_RULE_INTERSECT));
+	EXPECT_EQ(EINVAL, errno);
+
+	/* Partial intersect on srv0: keep BIND_TCP, drop CONNECT_TCP. */
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT,
+				       &keep_bind_p0,
+				       LANDLOCK_ADD_RULE_INTERSECT));
+
+	/* Full intersect on srv1: drop both BIND_TCP and CONNECT_TCP. */
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT,
+				       &clear_p1,
+				       LANDLOCK_ADD_RULE_INTERSECT));
+
+	enforce_ruleset(_metadata, ruleset_fd);
+	ASSERT_EQ(0, close(ruleset_fd));
+
+	test_bind_and_connect(_metadata, &self->srv0, false, true);
+	test_bind_and_connect(_metadata, &self->srv1, true, true);
+}
+
 TEST_F(ipv4_tcp, with_fs)
 {
 	const struct landlock_ruleset_attr ruleset_attr_fs_net = {
@@ -3892,6 +3955,393 @@ TEST_F(trace_net_check_rule, check_rule_net_fields)
 	EXPECT_STREQ("{bind_tcp}", field);
 
 	free(buf);
+}
+
+FIXTURE(supervisor_net)
+{
+	struct service_fixture srv0, srv1;
+};
+
+FIXTURE_VARIANT(supervisor_net)
+{
+	const size_t num_supervisors;
+	const int domain;
+	const int type;
+};
+
+FIXTURE_SETUP(supervisor_net)
+{
+	const struct protocol_variant prot = {
+		.domain = variant->domain,
+		.type = variant->type,
+	};
+
+	disable_caps(_metadata);
+
+	ASSERT_EQ(0, set_service(&self->srv0, prot, 0));
+	ASSERT_EQ(0, set_service(&self->srv1, prot, 1));
+
+	setup_loopback(_metadata);
+}
+
+FIXTURE_TEARDOWN(supervisor_net)
+{
+}
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_net, one_supervisor_ipv4_tcp) {
+	/* clang-format on */
+	.num_supervisors = 1,
+	.domain = AF_INET,
+	.type = SOCK_STREAM,
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_net, two_supervisors_ipv4_tcp) {
+	/* clang-format on */
+	.num_supervisors = 2,
+	.domain = AF_INET,
+	.type = SOCK_STREAM,
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_net, two_supervisors_ipv6_tcp) {
+	/* clang-format on */
+	.num_supervisors = 2,
+	.domain = AF_INET6,
+	.type = SOCK_STREAM,
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_net, two_supervisors_ipv4_udp) {
+	/* clang-format on */
+	.num_supervisors = 2,
+	.domain = AF_INET,
+	.type = SOCK_DGRAM,
+};
+
+static int try_bind_service(struct __test_metadata *const _metadata,
+			    const struct service_fixture *const srv)
+{
+	int fd, ret;
+
+	fd = socket_variant(srv);
+	EXPECT_LE(0, fd);
+	if (fd < 0)
+		return fd;
+	ret = bind_variant(fd, srv);
+	EXPECT_EQ(0, close(fd));
+	return ret;
+}
+
+static int try_connect_service(struct __test_metadata *const _metadata,
+			       const struct service_fixture *const srv)
+{
+	int fd, ret;
+
+	fd = socket_variant(srv);
+	EXPECT_LE(0, fd);
+	if (fd < 0)
+		return fd;
+	ret = connect_variant(fd, srv);
+	EXPECT_EQ(0, close(fd));
+	return ret;
+}
+
+TEST_F(supervisor_net, dynamic_bind)
+{
+	const __u64 bind_access = variant->type == SOCK_STREAM ?
+					  LANDLOCK_ACCESS_NET_BIND_TCP :
+					  LANDLOCK_ACCESS_NET_BIND_UDP;
+	const struct landlock_ruleset_attr attr = {
+		.handled_access_net = bind_access,
+	};
+	const struct landlock_net_port_attr port_rule = {
+		.allowed_access = bind_access,
+		.port = self->srv0.port,
+	};
+	int supervisor_fds[2] = { -1, -1 };
+	size_t i;
+
+	ASSERT_LE(variant->num_supervisors, ARRAY_SIZE(supervisor_fds));
+
+	for (i = 0; i < variant->num_supervisors; i++) {
+		int supervisee_fd;
+
+		supervisor_fds[i] = landlock_create_ruleset(
+			&attr, sizeof(attr),
+			LANDLOCK_CREATE_RULESET_SUPERVISOR);
+		if (supervisor_fds[i] < 0 && errno == EOPNOTSUPP)
+			SKIP(return, "Supervisor support is disabled");
+		ASSERT_LE(0, supervisor_fds[i]);
+
+		supervisee_fd = ioctl(supervisor_fds[i],
+				      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+		ASSERT_LE(0, supervisee_fd);
+		enforce_ruleset(_metadata, supervisee_fd);
+		ASSERT_EQ(0, close(supervisee_fd));
+	}
+
+	/* Denied before any supervisor commits. */
+	EXPECT_EQ(-EACCES, try_bind_service(_metadata, &self->srv0));
+	EXPECT_EQ(-EACCES, try_bind_service(_metadata, &self->srv1));
+
+	/* Rule added without commit must not take effect yet. */
+	ASSERT_EQ(0, landlock_add_rule(supervisor_fds[0],
+				       LANDLOCK_RULE_NET_PORT, &port_rule, 0));
+	EXPECT_EQ(-EACCES, try_bind_service(_metadata, &self->srv0));
+
+	/* Commit to the first supervisor. */
+	ASSERT_EQ(0, ioctl(supervisor_fds[0], LANDLOCK_IOCTL_COMMIT, 0));
+	if (variant->num_supervisors == 1) {
+		EXPECT_EQ(0, try_bind_service(_metadata, &self->srv0));
+	} else {
+		/* Second supervised layer still denies until it commits too. */
+		EXPECT_EQ(-EACCES, try_bind_service(_metadata, &self->srv0));
+
+		ASSERT_EQ(0, landlock_add_rule(supervisor_fds[1],
+					       LANDLOCK_RULE_NET_PORT,
+					       &port_rule, 0));
+		ASSERT_EQ(0,
+			  ioctl(supervisor_fds[1], LANDLOCK_IOCTL_COMMIT, 0));
+		EXPECT_EQ(0, try_bind_service(_metadata, &self->srv0));
+	}
+
+	/* Unrelated port remains denied. */
+	EXPECT_EQ(-EACCES, try_bind_service(_metadata, &self->srv1));
+
+	for (i = 0; i < variant->num_supervisors; i++)
+		ASSERT_EQ(0, close(supervisor_fds[i]));
+}
+
+TEST_F(supervisor_net, dynamic_connect)
+{
+	const __u64 connect_access =
+		variant->type == SOCK_STREAM ?
+			LANDLOCK_ACCESS_NET_CONNECT_TCP :
+			LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP;
+	const struct landlock_ruleset_attr attr = {
+		.handled_access_net = connect_access,
+	};
+	const struct landlock_net_port_attr port_rule = {
+		.allowed_access = connect_access,
+		.port = self->srv0.port,
+	};
+	int supervisor_fds[2] = { -1, -1 };
+	int srv_fd;
+	size_t i;
+
+	ASSERT_LE(variant->num_supervisors, ARRAY_SIZE(supervisor_fds));
+
+	/* Start a local peer before enforcing restrictions. */
+	srv_fd = socket_variant(&self->srv0);
+	ASSERT_LE(0, srv_fd);
+	ASSERT_EQ(0, bind_variant(srv_fd, &self->srv0));
+	if (variant->type == SOCK_STREAM)
+		ASSERT_EQ(0, listen(srv_fd, backlog));
+
+	for (i = 0; i < variant->num_supervisors; i++) {
+		int supervisee_fd;
+
+		supervisor_fds[i] = landlock_create_ruleset(
+			&attr, sizeof(attr),
+			LANDLOCK_CREATE_RULESET_SUPERVISOR);
+		if (supervisor_fds[i] < 0 && errno == EOPNOTSUPP) {
+			EXPECT_EQ(0, close(srv_fd));
+			SKIP(return, "Supervisor support is disabled");
+		}
+		ASSERT_LE(0, supervisor_fds[i]);
+
+		supervisee_fd = ioctl(supervisor_fds[i],
+				      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+		ASSERT_LE(0, supervisee_fd);
+		enforce_ruleset(_metadata, supervisee_fd);
+		ASSERT_EQ(0, close(supervisee_fd));
+	}
+
+	EXPECT_EQ(-EACCES, try_connect_service(_metadata, &self->srv0));
+
+	/* Commit to the first supervisor. */
+	ASSERT_EQ(0, landlock_add_rule(supervisor_fds[0],
+				       LANDLOCK_RULE_NET_PORT, &port_rule, 0));
+	ASSERT_EQ(0, ioctl(supervisor_fds[0], LANDLOCK_IOCTL_COMMIT, 0));
+	if (variant->num_supervisors == 1) {
+		EXPECT_EQ(0, try_connect_service(_metadata, &self->srv0));
+	} else {
+		EXPECT_EQ(-EACCES,
+			  try_connect_service(_metadata, &self->srv0));
+
+		ASSERT_EQ(0, landlock_add_rule(supervisor_fds[1],
+					       LANDLOCK_RULE_NET_PORT,
+					       &port_rule, 0));
+		ASSERT_EQ(0,
+			  ioctl(supervisor_fds[1], LANDLOCK_IOCTL_COMMIT, 0));
+		EXPECT_EQ(0, try_connect_service(_metadata, &self->srv0));
+	}
+
+	for (i = 0; i < variant->num_supervisors; i++)
+		ASSERT_EQ(0, close(supervisor_fds[i]));
+	ASSERT_EQ(0, close(srv_fd));
+}
+
+FIXTURE(supervisor_net_intersect)
+{
+	struct service_fixture tcp_srv0, tcp_srv1, udp_srv0;
+};
+
+FIXTURE_VARIANT(supervisor_net_intersect)
+{
+	const __u64 intersect_access;
+	const int expect_bind;
+	const int expect_connect;
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_net_intersect, keep_bind) {
+	/* clang-format on */
+	.intersect_access = LANDLOCK_ACCESS_NET_BIND_TCP,
+	.expect_bind = 0,
+	.expect_connect = -EACCES,
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_net_intersect, intersect_with_ungranted) {
+	/* clang-format on */
+	.intersect_access = LANDLOCK_ACCESS_NET_BIND_TCP |
+			    LANDLOCK_ACCESS_NET_BIND_UDP,
+	.expect_bind = 0,
+	.expect_connect = -EACCES,
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_net_intersect, disjoint_ungranted) {
+	/* clang-format on */
+	.intersect_access = LANDLOCK_ACCESS_NET_BIND_UDP,
+	.expect_bind = -EACCES,
+	.expect_connect = -EACCES,
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_net_intersect, remove_all) {
+	/* clang-format on */
+	.intersect_access = 0,
+	.expect_bind = -EACCES,
+	.expect_connect = -EACCES,
+};
+
+FIXTURE_SETUP(supervisor_net_intersect)
+{
+	const struct protocol_variant tcp_prot = {
+		.domain = AF_INET,
+		.type = SOCK_STREAM,
+	};
+	const struct protocol_variant udp_prot = {
+		.domain = AF_INET,
+		.type = SOCK_DGRAM,
+	};
+
+	disable_caps(_metadata);
+
+	ASSERT_EQ(0, set_service(&self->tcp_srv0, tcp_prot, 0));
+	ASSERT_EQ(0, set_service(&self->tcp_srv1, tcp_prot, 1));
+	ASSERT_EQ(0, set_service(&self->udp_srv0, udp_prot, 0));
+
+	setup_loopback(_metadata);
+}
+
+FIXTURE_TEARDOWN(supervisor_net_intersect)
+{
+}
+
+TEST_F(supervisor_net_intersect, intersect_rules)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP |
+				      LANDLOCK_ACCESS_NET_CONNECT_TCP |
+				      LANDLOCK_ACCESS_NET_BIND_UDP,
+	};
+	const struct landlock_net_port_attr initial_rule = {
+		.allowed_access = LANDLOCK_ACCESS_NET_BIND_TCP |
+				  LANDLOCK_ACCESS_NET_CONNECT_TCP,
+		.port = self->tcp_srv0.port,
+	};
+	const struct landlock_net_port_attr unhandled_rule = {
+		.allowed_access = LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP,
+		.port = self->tcp_srv0.port,
+	};
+	const struct landlock_net_port_attr nonexistent_rule = {
+		.allowed_access = LANDLOCK_ACCESS_NET_BIND_TCP,
+		.port = self->tcp_srv1.port,
+	};
+	const struct landlock_net_port_attr intersect_rule = {
+		.allowed_access = variant->intersect_access,
+		.port = self->tcp_srv0.port,
+	};
+	int supervisor_fd, supervisee_fd;
+
+	supervisor_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (supervisor_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, supervisor_fd);
+
+	supervisee_fd = ioctl(supervisor_fd,
+			      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, supervisee_fd);
+
+	/* Add BIND_TCP | CONNECT_TCP on port 0 (BIND_UDP not granted). */
+	ASSERT_EQ(0, landlock_add_rule(supervisor_fd, LANDLOCK_RULE_NET_PORT,
+				       &initial_rule, 0));
+	enforce_ruleset(_metadata, supervisee_fd);
+	ASSERT_EQ(0, close(supervisee_fd));
+
+	/* Before commit: all handled accesses denied. */
+	EXPECT_EQ(-EACCES, try_bind_service(_metadata, &self->tcp_srv0));
+	EXPECT_EQ(-EACCES, try_connect_service(_metadata, &self->tcp_srv0));
+	EXPECT_EQ(-EACCES, try_bind_service(_metadata, &self->udp_srv0));
+
+	/* After first commit: TCP bind/connect allowed, UDP bind still denied. */
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	EXPECT_EQ(0, try_bind_service(_metadata, &self->tcp_srv0));
+	EXPECT_EQ(-ECONNREFUSED,
+		  try_connect_service(_metadata, &self->tcp_srv0));
+	EXPECT_EQ(-EACCES, try_bind_service(_metadata, &self->udp_srv0));
+	EXPECT_EQ(-EACCES, try_bind_service(_metadata, &self->tcp_srv1));
+
+	/* Intersecting with an unhandled access right must fail with EINVAL. */
+	EXPECT_EQ(-1, landlock_add_rule(supervisor_fd, LANDLOCK_RULE_NET_PORT,
+					&unhandled_rule,
+					LANDLOCK_ADD_RULE_INTERSECT));
+	EXPECT_EQ(EINVAL, errno);
+
+	/*
+	 * Intersecting a port with no existing rule must succeed without
+	 * granting access.
+	 */
+	ASSERT_EQ(0, landlock_add_rule(supervisor_fd, LANDLOCK_RULE_NET_PORT,
+				       &nonexistent_rule,
+				       LANDLOCK_ADD_RULE_INTERSECT));
+
+	/* Intersect tcp_srv0 with the variant's access mask. */
+	ASSERT_EQ(0, landlock_add_rule(supervisor_fd, LANDLOCK_RULE_NET_PORT,
+				       &intersect_rule,
+				       LANDLOCK_ADD_RULE_INTERSECT));
+
+	/* Before commit: previous grants still apply. */
+	EXPECT_EQ(0, try_bind_service(_metadata, &self->tcp_srv0));
+	EXPECT_EQ(-ECONNREFUSED,
+		  try_connect_service(_metadata, &self->tcp_srv0));
+
+	/* After commit: intersected access rights take effect. */
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	EXPECT_EQ(variant->expect_bind,
+		  try_bind_service(_metadata, &self->tcp_srv0));
+	EXPECT_EQ(variant->expect_connect,
+		  try_connect_service(_metadata, &self->tcp_srv0));
+	EXPECT_EQ(-EACCES, try_bind_service(_metadata, &self->udp_srv0));
+	EXPECT_EQ(-EACCES, try_bind_service(_metadata, &self->tcp_srv1));
+
+	ASSERT_EQ(0, close(supervisor_fd));
 }
 
 TEST_HARNESS_MAIN

@@ -28,6 +28,7 @@
 #include "limits.h"
 #include "object.h"
 #include "ruleset.h"
+#include "supervisor.h"
 
 #include <trace/events/landlock.h>
 
@@ -193,11 +194,12 @@ static void build_check_ruleset(void)
  *      any, must be held by the caller.
  * @layers: One or multiple layers to be copied into the new rule.
  * @num_layers: The number of @layers entries.
+ * @intersect: If true, intersect (AND) access rights instead of extend (OR).
  *
  * When user space requests to add a new rule to a ruleset, @layers only
  * contains one entry and this entry is not assigned to any level.  In this
  * case, the new rule will extend @rules, similarly to a boolean OR between
- * access rights.
+ * access rights (unless @intersect is true).
  *
  * When merging a ruleset in a domain, or copying a domain, @layers will be
  * added to @rules as new constraints, similarly to a boolean AND between access
@@ -208,7 +210,7 @@ static void build_check_ruleset(void)
 int landlock_store_rule(struct landlock_rules *const rules,
 			const struct landlock_id id,
 			const struct landlock_layer (*layers)[],
-			const size_t num_layers)
+			const size_t num_layers, const bool intersect)
 {
 	struct rb_node **walker_node;
 	struct rb_node *parent_node = NULL;
@@ -244,20 +246,31 @@ int landlock_store_rule(struct landlock_rules *const rules,
 		if (WARN_ON_ONCE(num_layers != 1))
 			return -EINVAL;
 
-		/* If there is a matching rule, updates it. */
+		/* For rulesets: if there is a matching rule, updates it. */
 		if ((*layers)[0].level == 0) {
 			/*
 			 * Extends access rights when the request comes from
 			 * landlock_add_rule(2), i.e. @rules is not a domain.
+			 * If @intersect is true, intersect (AND) instead of
+			 * extend (OR).
 			 */
 			if (WARN_ON_ONCE(this->num_layers != 1))
 				return -EINVAL;
 			if (WARN_ON_ONCE(this->layers[0].level != 0))
 				return -EINVAL;
-			this->layers[0].access |= (*layers)[0].access;
-			this->layers[0].flags.quiet |= (*layers)[0].flags.quiet;
+			if (intersect) {
+				this->layers[0].access &= (*layers)[0].access;
+				this->layers[0].flags.quiet &=
+					(*layers)[0].flags.quiet;
+			} else {
+				this->layers[0].access |= (*layers)[0].access;
+				this->layers[0].flags.quiet |=
+					(*layers)[0].flags.quiet;
+			}
 			return 0;
 		}
+
+		/* TODO: remove a rule if it's empty */
 
 		if (WARN_ON_ONCE(this->layers[0].level == 0))
 			return -EINVAL;
@@ -276,6 +289,10 @@ int landlock_store_rule(struct landlock_rules *const rules,
 	}
 
 	/* There is no match for @id. */
+	if (intersect) {
+		/* Nothing to intersect with */
+		return 0;
+	}
 	build_check_ruleset();
 	if (rules->num_rules >= LANDLOCK_MAX_NUM_RULES)
 		return -E2BIG;
@@ -286,6 +303,40 @@ int landlock_store_rule(struct landlock_rules *const rules,
 	rb_insert_color(&new_rule->node, root);
 	rules->num_rules++;
 	return 0;
+}
+
+/**
+ * landlock_find_rule - Look up a rule in stable rule storage
+ *
+ * @rules: Storage kept alive and unchanged by the caller.
+ * @id: Rule identifier to look up.
+ *
+ * Return: A matching rule with the lifetime of @rules, or NULL.
+ */
+const struct landlock_rule *
+landlock_find_rule(const struct landlock_rules *const rules,
+		  const struct landlock_id id)
+{
+	const struct rb_root *root;
+	const struct rb_node *node;
+
+	root = landlock_get_rule_root((struct landlock_rules *)rules, id.type);
+	if (IS_ERR(root))
+		return NULL;
+	node = root->rb_node;
+
+	while (node) {
+		struct landlock_rule *this =
+			rb_entry(node, struct landlock_rule, node);
+
+		if (this->key.data == id.key.data)
+			return this;
+		if (this->key.data < id.key.data)
+			node = node->rb_right;
+		else
+			node = node->rb_left;
+	}
+	return NULL;
 }
 
 static void build_check_layer(void)
@@ -319,11 +370,12 @@ int landlock_insert_rule(struct landlock_ruleset *const ruleset,
 		},
 	} };
 	int err;
+	const bool intersect = !!(flags & LANDLOCK_ADD_RULE_INTERSECT);
 
 	build_check_layer();
 	lockdep_assert_held(&ruleset->lock);
 	err = landlock_store_rule(&ruleset->rules, id, &layers,
-				  ARRAY_SIZE(layers));
+				  ARRAY_SIZE(layers), intersect);
 
 #ifdef CONFIG_TRACEPOINTS
 	if (!err)
@@ -331,6 +383,70 @@ int landlock_insert_rule(struct landlock_ruleset *const ruleset,
 #endif /* CONFIG_TRACEPOINTS */
 
 	return err;
+}
+
+static int copy_tree(struct landlock_rules *const dst,
+		     struct landlock_rules *const src,
+		     const enum landlock_key_type key_type)
+{
+	struct landlock_rule *walker_rule, *next_rule;
+	struct rb_root *src_root;
+	int err = 0;
+
+	might_sleep();
+
+	src_root = landlock_get_rule_root(src, key_type);
+	if (IS_ERR(src_root))
+		return PTR_ERR(src_root);
+
+	rbtree_postorder_for_each_entry_safe(walker_rule, next_rule, src_root,
+					     node) {
+		const struct landlock_id id = {
+			.key = walker_rule->key,
+			.type = key_type,
+		};
+
+		err = landlock_store_rule(dst, id, &walker_rule->layers,
+					  walker_rule->num_layers, false);
+		if (err)
+			return err;
+	}
+	return err;
+}
+
+/**
+ * landlock_copy_rules - Copy all rules from @src into @dst
+ *
+ * @dst: Empty rule storage to copy into.
+ * @src: Rule storage to copy.
+ *
+ * Insert a copy of each rule in @src into @dst.  References to underlying
+ * landlock objects are acquired for @dst.  On failure, the caller must
+ * still free any partially copied rules.
+ *
+ * The caller must ensure no concurrent modifications is possible on either
+ * @src or @dst.  In the case where @src is contained within a ruleset, the
+ * caller must hold the ruleset lock.
+ *
+ * Return: 0 on success, -errno on failure.
+ */
+int landlock_copy_rules(struct landlock_rules *const dst,
+			struct landlock_rules *const src)
+{
+	int err;
+
+	might_sleep();
+	err = copy_tree(dst, src, LANDLOCK_KEY_INODE);
+	if (err)
+		return err;
+
+#if IS_ENABLED(CONFIG_INET)
+	err = copy_tree(dst, src, LANDLOCK_KEY_NET_PORT);
+	if (err)
+		return err;
+#endif /* IS_ENABLED(CONFIG_INET) */
+
+	return 0;
 }
 
 void landlock_free_rules(struct landlock_rules *const rules)
@@ -354,6 +470,9 @@ static void free_ruleset(struct landlock_ruleset *const ruleset)
 	might_sleep();
 	trace_landlock_free_ruleset(ruleset);
 	landlock_free_rules(&ruleset->rules);
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	landlock_put_supervisor(ruleset->supervisor);
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 	kfree(ruleset);
 }
 

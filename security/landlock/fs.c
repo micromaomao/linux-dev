@@ -52,6 +52,7 @@
 #include "object.h"
 #include "ruleset.h"
 #include "setup.h"
+#include "supervisor.h"
 
 #include <trace/events/landlock.h>
 
@@ -404,8 +405,8 @@ static bool get_inode_id(const struct dentry *const dentry,
 	/*
 	 * rcu_access_pointer() is sufficient: the pointer is used only as a
 	 * numeric comparison key for rule lookup, not dereferenced.  The object
-	 * cannot be freed while the domain exists because the domain's rule
-	 * tree holds its own reference to it.
+	 * cannot be freed if it matches a rule: the domain or captured
+	 * supervisor snapshot holds a reference to it.
 	 */
 	id->key.object = rcu_access_pointer(
 		landlock_inode(d_backing_inode(dentry))->object);
@@ -416,7 +417,8 @@ static bool unmask_layers_fs(const struct landlock_domain *const domain,
 			     const struct landlock_id id,
 			     const access_mask_t access_request,
 			     struct layer_masks *masks,
-			     const struct dentry *const dentry)
+			     const struct dentry *const dentry,
+			     const struct supervisor_committed_cache *const cache)
 {
 	const struct landlock_rule *rule = NULL;
 	bool ret;
@@ -425,6 +427,13 @@ static bool unmask_layers_fs(const struct landlock_domain *const domain,
 	if (rule)
 		trace_landlock_check_rule_inode(domain, rule, access_request,
 						dentry);
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	// todo: if this is checking for optional accesses at file open time,
+	// don't involve supervisor?  So that we don't "lock in" supervisor
+	// allowed optional accesses which may be taken away later.
+	if (!ret && cache)
+		ret = landlock_unmask_supervisor_layers(domain, id, masks, cache);
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 	return ret;
 }
 
@@ -752,36 +761,87 @@ static void test_is_eacces_with_write(struct kunit *const test)
 #undef IE_FALSE
 
 /**
+ * struct path_access_check_data - Requests with a common path to check
+ */
+struct path_access_check_data {
+	/**
+	 * @domain: Domain to check against.
+	 */
+	const struct landlock_domain *domain;
+	/**
+	 * @path: File hierarchy to walk through.  For refer checks, this would
+	 * be the common mountpoint.
+	 */
+	const struct path *path;
+	/**
+	 * @access_request_parent1: Accesses to check, once
+	 * @layer_masks_parent1 is equal to @layer_masks_parent2 (if any).
+	 * This is tied to the unique requested path for most actions, or the
+	 * source in case of a refer action (i.e. rename or link), or the
+	 * source and destination in case of RENAME_EXCHANGE.
+	 */
+	access_mask_t access_request_parent1;
+	/**
+	 * @access_request_parent2: Similar to @access_request_parent1 but for
+	 * a request involving a source and a destination.  This refers to the
+	 * destination, except in case of RENAME_EXCHANGE where it also refers
+	 * to the source.  Must be set to 0 when using a simple path request.
+	 */
+	access_mask_t access_request_parent2;
+	/**
+	 * @layer_masks_parent1: Pointer to a matrix of layer masks per access
+	 * masks, identifying the layers that forbid a specific access.  Bits
+	 * from this matrix can be unset according to the @path walk.  An empty
+	 * matrix means that @domain allows all possible Landlock accesses
+	 * (i.e. not only those identified by @access_request_parent1).  This
+	 * matrix can initially refer to domain layer masks and, when the
+	 * accesses for the destination and source are the same, to requested
+	 * layer masks.
+	 */
+	struct layer_masks *layer_masks_parent1;
+	/**
+	 * @layer_masks_parent2: Similar to @layer_masks_parent1 but for a
+	 * refer action.  This must be NULL otherwise.
+	 */
+	struct layer_masks *layer_masks_parent2;
+	/**
+	 * @dentry_child1: Dentry to the initial child of the parent1 path.
+	 * This pointer must be NULL for non-refer actions (i.e. not link nor
+	 * rename).
+	 */
+	struct dentry *dentry_child1;
+	/**
+	 * @dentry_child2: Dentry to the initial child of the parent2 path.
+	 * This pointer is only set for RENAME_EXCHANGE actions and must be
+	 * NULL
+	 * otherwise.
+	 */
+	struct dentry *dentry_child2;
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	/**
+	 * @supervisor_cache: Snapshots owned by the supervised wrapper.
+	 * NULL for checks without supervisor grants.
+	 */
+	const struct supervisor_committed_cache *supervisor_cache;
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+	/**
+	 * @log_request_parent1: Audit request to fill if the related access is
+	 * denied.
+	 */
+	struct landlock_request *log_request_parent1;
+	/**
+	 * @log_request_parent2: Audit request to fill if the related access is
+	 * denied.
+	 */
+	struct landlock_request *log_request_parent2;
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+};
+
+/**
  * is_access_to_paths_allowed - Check accesses for requests with a common path
  *
- * @domain: Domain to check against.
- * @path: File hierarchy to walk through.  For refer checks, this would be
- *     the common mountpoint.
- * @access_request_parent1: Accesses to check, once @layer_masks_parent1 is
- *     equal to @layer_masks_parent2 (if any).  This is tied to the unique
- *     requested path for most actions, or the source in case of a refer action
- *     (i.e. rename or link), or the source and destination in case of
- *     RENAME_EXCHANGE.
- * @layer_masks_parent1: Pointer to a matrix of layer masks per access
- *     masks, identifying the layers that forbid a specific access.  Bits from
- *     this matrix can be unset according to the @path walk.  An empty matrix
- *     means that @domain allows all possible Landlock accesses (i.e. not only
- *     those identified by @access_request_parent1).  This matrix can
- *     initially refer to domain layer masks and, when the accesses for the
- *     destination and source are the same, to requested layer masks.
- * @log_request_parent1: Audit request to fill if the related access is denied.
- * @dentry_child1: Dentry to the initial child of the parent1 path.  This
- *     pointer must be NULL for non-refer actions (i.e. not link nor rename).
- * @access_request_parent2: Similar to @access_request_parent1 but for a
- *     request involving a source and a destination.  This refers to the
- *     destination, except in case of RENAME_EXCHANGE where it also refers to
- *     the source.  Must be set to 0 when using a simple path request.
- * @layer_masks_parent2: Similar to @layer_masks_parent1 but for a refer
- *     action.  This must be NULL otherwise.
- * @log_request_parent2: Audit request to fill if the related access is denied.
- * @dentry_child2: Dentry to the initial child of the parent2 path.  This
- *     pointer is only set for RENAME_EXCHANGE actions and must be NULL
- *     otherwise.
+ * @data: Check parameters and pointers to caller-owned masks and log requests.
  *
  * This helper first checks that the destination has a superset of restrictions
  * compared to the source (if any) for a common path.  Because of
@@ -792,16 +852,7 @@ static void test_is_eacces_with_write(struct kunit *const test)
  * Return: True if the access request is granted, false otherwise.
  */
 static bool
-is_access_to_paths_allowed(const struct landlock_domain *const domain,
-			   const struct path *const path,
-			   const access_mask_t access_request_parent1,
-			   struct layer_masks *layer_masks_parent1,
-			   struct landlock_request *const log_request_parent1,
-			   struct dentry *const dentry_child1,
-			   const access_mask_t access_request_parent2,
-			   struct layer_masks *layer_masks_parent2,
-			   struct landlock_request *const log_request_parent2,
-			   struct dentry *const dentry_child2)
+is_access_to_paths_allowed(const struct path_access_check_data *const data)
 {
 	bool allowed_parent1 = false, allowed_parent2 = false, is_dom_check,
 	     child1_is_directory = true, child2_is_directory = true;
@@ -813,26 +864,31 @@ is_access_to_paths_allowed(const struct landlock_domain *const domain,
 	struct layer_masks _layer_masks_child1, _layer_masks_child2;
 	struct layer_masks *layer_masks_child1 = NULL,
 			   *layer_masks_child2 = NULL;
+	const struct supervisor_committed_cache *cache = NULL;
 
-	if (!access_request_parent1 && !access_request_parent2)
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	cache = data->supervisor_cache;
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
+	if (!data->access_request_parent1 && !data->access_request_parent2)
 		return true;
 
-	if (WARN_ON_ONCE(!path))
+	if (WARN_ON_ONCE(!data->path))
 		return true;
 
-	if (is_nouser_or_private(path->dentry))
+	if (is_nouser_or_private(data->path->dentry))
 		return true;
 
-	if (WARN_ON_ONCE(!layer_masks_parent1))
+	if (WARN_ON_ONCE(!data->layer_masks_parent1))
 		return false;
 
-	allowed_parent1 = is_layer_masks_allowed(layer_masks_parent1);
+	allowed_parent1 = is_layer_masks_allowed(data->layer_masks_parent1);
 
-	if (unlikely(layer_masks_parent2)) {
-		if (WARN_ON_ONCE(!dentry_child1))
+	if (unlikely(data->layer_masks_parent2)) {
+		if (WARN_ON_ONCE(!data->dentry_child1))
 			return false;
 
-		allowed_parent2 = is_layer_masks_allowed(layer_masks_parent2);
+		allowed_parent2 = is_layer_masks_allowed(data->layer_masks_parent2);
 
 		/*
 		 * For a double request, first check for potential privilege
@@ -840,14 +896,14 @@ is_access_to_paths_allowed(const struct landlock_domain *const domain,
 		 * a superset of the meaningful requested accesses).
 		 */
 		access_masked_parent1 = access_masked_parent2 =
-			landlock_union_access_masks(domain).fs;
+			landlock_union_access_masks(data->domain).fs;
 		is_dom_check = true;
 	} else {
-		if (WARN_ON_ONCE(dentry_child1 || dentry_child2))
+		if (WARN_ON_ONCE(data->dentry_child1 || data->dentry_child2))
 			return false;
 		/* For a simple request, only check for requested accesses. */
-		access_masked_parent1 = access_request_parent1;
-		access_masked_parent2 = access_request_parent2;
+		access_masked_parent1 = data->access_request_parent1;
+		access_masked_parent2 = data->access_request_parent2;
 		/*
 		 * Simple requests have no parent2 to check, so parent2 is
 		 * trivially allowed.  This must be set explicitly because the
@@ -859,40 +915,42 @@ is_access_to_paths_allowed(const struct landlock_domain *const domain,
 		is_dom_check = false;
 	}
 
-	if (unlikely(dentry_child1)) {
+	if (unlikely(data->dentry_child1)) {
 		struct landlock_id id = {
 			.type = LANDLOCK_KEY_INODE,
 		};
 		access_mask_t handled;
 
-		handled = landlock_init_layer_masks(domain,
+		handled = landlock_init_layer_masks(data->domain,
 						    LANDLOCK_MASK_ACCESS_FS,
 						    &_layer_masks_child1,
 						    LANDLOCK_KEY_INODE);
-		if (handled && get_inode_id(dentry_child1, &id))
-			unmask_layers_fs(domain, id, handled,
-					 &_layer_masks_child1, dentry_child1);
+		if (handled && get_inode_id(data->dentry_child1, &id))
+			unmask_layers_fs(data->domain, id, handled,
+					 &_layer_masks_child1, data->dentry_child1,
+					 cache);
 		layer_masks_child1 = &_layer_masks_child1;
-		child1_is_directory = d_is_dir(dentry_child1);
+		child1_is_directory = d_is_dir(data->dentry_child1);
 	}
-	if (unlikely(dentry_child2)) {
+	if (unlikely(data->dentry_child2)) {
 		struct landlock_id id = {
 			.type = LANDLOCK_KEY_INODE,
 		};
 		access_mask_t handled;
 
-		handled = landlock_init_layer_masks(domain,
+		handled = landlock_init_layer_masks(data->domain,
 						    LANDLOCK_MASK_ACCESS_FS,
 						    &_layer_masks_child2,
 						    LANDLOCK_KEY_INODE);
-		if (handled && get_inode_id(dentry_child2, &id))
-			unmask_layers_fs(domain, id, handled,
-					 &_layer_masks_child2, dentry_child2);
+		if (handled && get_inode_id(data->dentry_child2, &id))
+			unmask_layers_fs(data->domain, id, handled,
+					 &_layer_masks_child2, data->dentry_child2,
+					 cache);
 		layer_masks_child2 = &_layer_masks_child2;
-		child2_is_directory = d_is_dir(dentry_child2);
+		child2_is_directory = d_is_dir(data->dentry_child2);
 	}
 
-	walker_path = *path;
+	walker_path = *data->path;
 	path_get(&walker_path);
 	/*
 	 * We need to walk through all the hierarchy to not miss any relevant
@@ -913,8 +971,8 @@ is_access_to_paths_allowed(const struct landlock_domain *const domain,
 		 */
 		if (unlikely(is_dom_check &&
 			     no_more_access(
-				     layer_masks_parent1, layer_masks_child1,
-				     child1_is_directory, layer_masks_parent2,
+				     data->layer_masks_parent1, layer_masks_child1,
+				     child1_is_directory, data->layer_masks_parent2,
 				     layer_masks_child2,
 				     child2_is_directory))) {
 			/*
@@ -922,17 +980,17 @@ is_access_to_paths_allowed(const struct landlock_domain *const domain,
 			 * handled accesses to requested accesses.
 			 */
 			is_dom_check = false;
-			access_masked_parent1 = access_request_parent1;
-			access_masked_parent2 = access_request_parent2;
+			access_masked_parent1 = data->access_request_parent1;
+			access_masked_parent2 = data->access_request_parent2;
 
 			allowed_parent1 =
 				allowed_parent1 ||
 				scope_to_request(access_masked_parent1,
-						 layer_masks_parent1);
+						 data->layer_masks_parent1);
 			allowed_parent2 =
 				allowed_parent2 ||
 				scope_to_request(access_masked_parent2,
-						 layer_masks_parent2);
+						 data->layer_masks_parent2);
 
 			/* Stops when all accesses are granted. */
 			if (allowed_parent1 && allowed_parent2)
@@ -942,16 +1000,16 @@ is_access_to_paths_allowed(const struct landlock_domain *const domain,
 		if (get_inode_id(walker_path.dentry, &id)) {
 			allowed_parent1 =
 				allowed_parent1 ||
-				unmask_layers_fs(domain, id,
+				unmask_layers_fs(data->domain, id,
 						 access_masked_parent1,
-						 layer_masks_parent1,
-						 walker_path.dentry);
+						 data->layer_masks_parent1,
+						 walker_path.dentry, cache);
 			allowed_parent2 =
 				allowed_parent2 ||
-				unmask_layers_fs(domain, id,
+				unmask_layers_fs(data->domain, id,
 						 access_masked_parent2,
-						 layer_masks_parent2,
-						 walker_path.dentry);
+						 data->layer_masks_parent2,
+						 walker_path.dentry, cache);
 		}
 
 		/* Stops when a rule from each layer grants access. */
@@ -1001,30 +1059,52 @@ jump_up:
 	}
 	path_put(&walker_path);
 
-	/*
-	 * Check CONFIG_SECURITY_LANDLOCK_LOG to enable elision of
-	 * log_request_parent* and associated caller's stack variables thanks to
-	 * dead code elimination.
-	 */
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
-	if (!allowed_parent1 && log_request_parent1) {
-		log_request_parent1->type = LANDLOCK_REQUEST_FS_ACCESS;
-		log_request_parent1->audit.type = LSM_AUDIT_DATA_PATH;
-		log_request_parent1->audit.u.path = *path;
-		log_request_parent1->access = access_masked_parent1;
-		log_request_parent1->layer_masks = layer_masks_parent1;
+	if (!allowed_parent1 && data->log_request_parent1) {
+		data->log_request_parent1->type = LANDLOCK_REQUEST_FS_ACCESS;
+		data->log_request_parent1->audit.type = LSM_AUDIT_DATA_PATH;
+		data->log_request_parent1->audit.u.path = *data->path;
+		data->log_request_parent1->access = access_masked_parent1;
+		data->log_request_parent1->layer_masks = data->layer_masks_parent1;
 	}
 
-	if (!allowed_parent2 && log_request_parent2) {
-		log_request_parent2->type = LANDLOCK_REQUEST_FS_ACCESS;
-		log_request_parent2->audit.type = LSM_AUDIT_DATA_PATH;
-		log_request_parent2->audit.u.path = *path;
-		log_request_parent2->access = access_masked_parent2;
-		log_request_parent2->layer_masks = layer_masks_parent2;
+	if (!allowed_parent2 && data->log_request_parent2) {
+		data->log_request_parent2->type = LANDLOCK_REQUEST_FS_ACCESS;
+		data->log_request_parent2->audit.type = LSM_AUDIT_DATA_PATH;
+		data->log_request_parent2->audit.u.path = *data->path;
+		data->log_request_parent2->access = access_masked_parent2;
+		data->log_request_parent2->layer_masks = data->layer_masks_parent2;
 	}
 #endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 
 	return allowed_parent1 && allowed_parent2;
+}
+
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+/* Keep the snapshot array off the unsupervised call path's stack. */
+static noinline bool
+check_paths_supervised(struct path_access_check_data *const data)
+{
+	struct supervisor_committed_cache cache;
+	bool allowed;
+
+	landlock_capture_supervisor_committed_cache(data->domain, &cache);
+	data->supervisor_cache = &cache;
+	allowed = is_access_to_paths_allowed(data);
+	data->supervisor_cache = NULL;
+	landlock_release_supervisor_committed_cache(&cache);
+	return allowed;
+}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
+static bool check_paths(struct path_access_check_data *const data)
+{
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (data->domain->hierarchy->has_supervisor)
+		return check_paths_supervised(data);
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
+	return is_access_to_paths_allowed(data);
 }
 
 static int current_check_access_path(const struct path *const path,
@@ -1036,7 +1116,9 @@ static int current_check_access_path(const struct path *const path,
 	const struct landlock_cred_security *const subject =
 		landlock_get_applicable_subject(current_cred(), masks, NULL);
 	struct layer_masks layer_masks;
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
 	struct landlock_request request = {};
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 
 	if (!subject)
 		return 0;
@@ -1044,12 +1126,21 @@ static int current_check_access_path(const struct path *const path,
 	access_request = landlock_init_layer_masks(subject->domain,
 						   access_request, &layer_masks,
 						   LANDLOCK_KEY_INODE);
-	if (is_access_to_paths_allowed(subject->domain, path, access_request,
-				       &layer_masks, &request, NULL, 0, NULL,
-				       NULL, NULL))
+	struct path_access_check_data data = {
+		.domain = subject->domain,
+		.path = path,
+		.access_request_parent1 = access_request,
+		.layer_masks_parent1 = &layer_masks,
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+		.log_request_parent1 = &request,
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+	};
+	if (check_paths(&data))
 		return 0;
 
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
 	landlock_log_denial(subject, &request);
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 	return -EACCES;
 }
 
@@ -1103,6 +1194,8 @@ static access_mask_t maybe_remove(const struct dentry *const dentry)
  * @mnt_root: Last directory to check.
  * @dir: Directory to start the walk from.
  * @layer_masks_dom: Where to store the collected accesses.
+ * @cache: Supervisor snapshots shared by all walks in this refer check,
+ *     or NULL for an unsupervised domain.
  *
  * This helper is useful to begin a path walk from the @dir directory to a
  * @mnt_root directory used as a mount point.  This mount point is the common
@@ -1123,7 +1216,8 @@ static access_mask_t maybe_remove(const struct dentry *const dentry)
 static bool collect_domain_accesses(const struct landlock_domain *const domain,
 				    const struct dentry *const mnt_root,
 				    struct dentry *dir,
-				    struct layer_masks *layer_masks_dom)
+				    struct layer_masks *layer_masks_dom,
+				    const struct supervisor_committed_cache *const cache)
 {
 	bool ret = false;
 	access_mask_t access_masked_dom;
@@ -1149,7 +1243,7 @@ static bool collect_domain_accesses(const struct landlock_domain *const domain,
 		/* Gets all layers allowing all domain accesses. */
 		if (get_inode_id(dir, &id) &&
 		    unmask_layers_fs(domain, id, access_masked_dom,
-				     layer_masks_dom, dir)) {
+				     layer_masks_dom, dir, cache)) {
 			/*
 			 * Stops when all handled accesses are allowed by at
 			 * least one rule in each layer.
@@ -1174,14 +1268,17 @@ static bool collect_domain_accesses(const struct landlock_domain *const domain,
 }
 
 /**
- * current_check_refer_path - Check if a rename or link action is allowed
+ * check_refer_path - Check if a rename or link action is allowed
  *
+ * @subject: Subject whose domain is checked.
  * @old_dentry: File or directory requested to be moved or linked.
  * @new_dir: Destination parent directory.
  * @new_dentry: Destination file or directory.
  * @removable: Sets to true if it is a rename operation.
  * @exchange: Sets to true if it is a rename operation with RENAME_EXCHANGE.
  * @whiteout: Sets to true if it is a rename operation with RENAME_WHITEOUT.
+ * @cache: Supervisor snapshots captured before either parent pathwalk, or
+ *     NULL for an unsupervised domain.
  *
  * Because of its unprivileged constraints, Landlock relies on file hierarchies
  * (and not only inodes) to tie access rights to files.  Being able to link or
@@ -1226,23 +1323,22 @@ static bool collect_domain_accesses(const struct landlock_domain *const domain,
  * access rights from @new_dir, or -EACCES if file removal or creation is
  * denied.
  */
-static int current_check_refer_path(struct dentry *const old_dentry,
-				    const struct path *const new_dir,
-				    struct dentry *const new_dentry,
-				    const bool removable, const bool exchange,
-				    const bool whiteout)
+static int check_refer_path(const struct landlock_cred_security *const subject,
+			    struct dentry *const old_dentry,
+			    const struct path *const new_dir,
+			    struct dentry *const new_dentry,
+			    const bool removable, const bool exchange,
+			    const bool whiteout,
+			    const struct supervisor_committed_cache *const cache)
 {
-	const struct landlock_cred_security *const subject =
-		landlock_get_applicable_subject(current_cred(), any_fs, NULL);
 	bool allow_parent1, allow_parent2;
 	access_mask_t access_request_parent1, access_request_parent2;
 	struct path mnt_dir;
 	struct dentry *old_parent;
 	struct layer_masks layer_masks_parent1 = {}, layer_masks_parent2 = {};
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
 	struct landlock_request request1 = {}, request2 = {};
-
-	if (!subject)
-		return 0;
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 
 	if (unlikely(d_is_negative(old_dentry)))
 		return -ENOENT;
@@ -1278,13 +1374,24 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 			subject->domain,
 			access_request_parent1 | access_request_parent2,
 			&layer_masks_parent1, LANDLOCK_KEY_INODE);
-		if (is_access_to_paths_allowed(subject->domain, new_dir,
-					       access_request_parent1,
-					       &layer_masks_parent1, &request1,
-					       NULL, 0, NULL, NULL, NULL))
+		struct path_access_check_data data = {
+			.domain = subject->domain,
+			.path = new_dir,
+			.access_request_parent1 = access_request_parent1,
+			.layer_masks_parent1 = &layer_masks_parent1,
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+			.supervisor_cache = cache,
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+			.log_request_parent1 = &request1,
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+		};
+		if (is_access_to_paths_allowed(&data))
 			return 0;
 
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
 		landlock_log_denial(subject, &request1);
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 		return -EACCES;
 	}
 
@@ -1308,10 +1415,10 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 	/* new_dir->dentry is equal to new_dentry->d_parent */
 	allow_parent1 = collect_domain_accesses(subject->domain, mnt_dir.dentry,
 						old_parent,
-						&layer_masks_parent1);
+						&layer_masks_parent1, cache);
 	allow_parent2 = collect_domain_accesses(subject->domain, mnt_dir.dentry,
 						new_dir->dentry,
-						&layer_masks_parent2);
+						&layer_masks_parent2, cache);
 	if (allow_parent1 && allow_parent2) {
 		dput(old_parent);
 		return 0;
@@ -1323,15 +1430,29 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 	 * parent access rights.  This will be useful to compare with the
 	 * destination parent access rights.
 	 */
-	if (is_access_to_paths_allowed(
-		    subject->domain, &mnt_dir, access_request_parent1,
-		    &layer_masks_parent1, &request1, old_dentry,
-		    access_request_parent2, &layer_masks_parent2, &request2,
-		    exchange ? new_dentry : NULL)) {
+	struct path_access_check_data data = {
+		.domain = subject->domain,
+		.path = &mnt_dir,
+		.access_request_parent1 = access_request_parent1,
+		.access_request_parent2 = access_request_parent2,
+		.layer_masks_parent1 = &layer_masks_parent1,
+		.layer_masks_parent2 = &layer_masks_parent2,
+		.dentry_child1 = old_dentry,
+		.dentry_child2 = exchange ? new_dentry : NULL,
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+		.supervisor_cache = cache,
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+		.log_request_parent1 = &request1,
+		.log_request_parent2 = &request2,
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+	};
+	if (is_access_to_paths_allowed(&data)) {
 		dput(old_parent);
 		return 0;
 	}
 
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
 	if (request1.access) {
 		request1.audit.u.path.dentry = old_parent;
 		landlock_log_denial(subject, &request1);
@@ -1340,6 +1461,7 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 		request2.audit.u.path.dentry = new_dir->dentry;
 		landlock_log_denial(subject, &request2);
 	}
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 	dput(old_parent);
 
 	/*
@@ -1357,6 +1479,50 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 	 * source or the destination.
 	 */
 	return -EXDEV;
+}
+
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+/* Keep one snapshot for both parent walks, child rules and common ancestry. */
+static noinline int
+check_refer_path_supervised(const struct landlock_cred_security *const subject,
+			    struct dentry *const old_dentry,
+			    const struct path *const new_dir,
+			    struct dentry *const new_dentry,
+			    const bool removable, const bool exchange,
+			    const bool whiteout)
+{
+	struct supervisor_committed_cache cache;
+	int err;
+
+	landlock_capture_supervisor_committed_cache(subject->domain, &cache);
+	err = check_refer_path(subject, old_dentry, new_dir, new_dentry,
+			       removable, exchange, whiteout, &cache);
+	landlock_release_supervisor_committed_cache(&cache);
+	return err;
+}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
+static int current_check_refer_path(struct dentry *const old_dentry,
+				    const struct path *const new_dir,
+				    struct dentry *const new_dentry,
+				    const bool removable, const bool exchange,
+				    const bool whiteout)
+{
+	const struct landlock_cred_security *const subject =
+		landlock_get_applicable_subject(current_cred(), any_fs, NULL);
+
+	if (!subject)
+		return 0;
+
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (subject->domain->hierarchy->has_supervisor)
+		return check_refer_path_supervised(subject, old_dentry, new_dir,
+						   new_dentry, removable,
+						   exchange, whiteout);
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
+	return check_refer_path(subject, old_dentry, new_dir, new_dentry,
+				removable, exchange, whiteout, NULL);
 }
 
 /* Inode hooks */
@@ -1752,7 +1918,9 @@ static int hook_unix_find(const struct path *const path, struct sock *other,
 	const struct landlock_domain *dom_other;
 	const struct landlock_cred_security *subject;
 	struct layer_masks layer_masks;
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
 	struct landlock_request request = {};
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 	static const struct access_masks fs_resolve_unix = {
 		.fs = LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
 	};
@@ -1794,12 +1962,21 @@ static int hook_unix_find(const struct path *const path, struct sock *other,
 	unix_state_unlock(other);
 
 	/* Checks the connections to allow-listed paths. */
-	if (is_access_to_paths_allowed(subject->domain, path,
-				       fs_resolve_unix.fs, &layer_masks,
-				       &request, NULL, 0, NULL, NULL, NULL))
+	struct path_access_check_data data = {
+		.domain = subject->domain,
+		.path = path,
+		.access_request_parent1 = fs_resolve_unix.fs,
+		.layer_masks_parent1 = &layer_masks,
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+		.log_request_parent1 = &request,
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+	};
+	if (check_paths(&data))
 		return 0;
 
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
 	landlock_log_denial(subject, &request);
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 	return -EACCES;
 }
 
@@ -1860,7 +2037,9 @@ static int hook_file_open(struct file *const file)
 		optional_access;
 	const struct landlock_cred_security *const subject =
 		landlock_get_applicable_subject(file->f_cred, any_fs, NULL);
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
 	struct landlock_request request = {};
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 
 	if (!subject)
 		return 0;
@@ -1882,12 +2061,18 @@ static int hook_file_open(struct file *const file)
 
 	full_access_request = open_access_request | optional_access;
 
-	if (is_access_to_paths_allowed(
-		    subject->domain, &file->f_path,
-		    landlock_init_layer_masks(subject->domain,
-					      full_access_request, &layer_masks,
-					      LANDLOCK_KEY_INODE),
-		    &layer_masks, &request, NULL, 0, NULL, NULL, NULL)) {
+	struct path_access_check_data data = {
+		.domain = subject->domain,
+		.path = &file->f_path,
+		.access_request_parent1 = landlock_init_layer_masks(
+			subject->domain, full_access_request, &layer_masks,
+			LANDLOCK_KEY_INODE),
+		.layer_masks_parent1 = &layer_masks,
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+		.log_request_parent1 = &request,
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+	};
+	if (check_paths(&data)) {
 		allowed_access = full_access_request;
 	} else {
 		/*
@@ -1919,14 +2104,113 @@ static int hook_file_open(struct file *const file)
 	if (access_mask_subset(open_access_request, allowed_access))
 		return 0;
 
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
 	/* Sets access to reflect the actual request. */
 	request.access = open_access_request;
 	landlock_log_denial(subject, &request);
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 	return -EACCES;
 }
 
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+/*
+ * check_supervisor_optional_access_recheck - Re-check supervisor rulesets
+ *                                            for optional access rights
+ *
+ * When an optional access right was denied at file open time, this helper
+ * re-checks if supervisor rulesets now allow the access using a full pathwalk.
+ * This is necessary because supervisor rules on parent directories (e.g., /bin)
+ * must apply to child files (e.g., /bin/sh).
+ *
+ * Using is_access_to_paths_allowed for the re-check ensures consistency with
+ * how regular access checks work and handles the pathwalk correctly.
+ *
+ * @file: The file being operated on
+ * @access_request: The optional access right being requested
+ * @out_deny_masks: If non-NULL, filled with deny_masks for audit logging
+ * @out_quiet_access: If non-NULL, filled with quiet accesses for audit
+ *
+ * Returns: true if supervisor rulesets now allow the access, false otherwise.
+ */
+// TODO: think of a better way to do this if possible that avoids another
+// path walk, although it might require essentially storeing the result of
+// the path walk as a landlock_object array in the landlock f_cred...
+// but even that is better since the semantic is consistent with what
+// happens in the non-supervisor case when the file is moved (permissions
+// are not changed even if the file changes parent)
+static bool check_supervisor_optional_access_recheck(
+	const struct file *const file, const access_mask_t access_request,
+	deny_masks_t *out_deny_masks, access_mask_t *out_quiet_access)
+{
+	const struct landlock_domain *domain =
+		landlock_cred(file->f_cred)->domain;
+	struct layer_masks layer_masks;
+	struct path path;
+	access_mask_t handled;
+	bool allowed;
+
+	if (!domain || !domain->hierarchy->has_supervisor)
+		return false;
+
+	/* Initialize layer masks for the optional access request */
+	handled = landlock_init_layer_masks(domain, access_request,
+					    &layer_masks, LANDLOCK_KEY_INODE);
+	if (!handled)
+		return true; /* Access not handled, so allowed */
+
+	/* Get the file's path for the pathwalk */
+	path = file->f_path;
+	path_get(&path);
+
+	/*
+	 * Re-check access using full pathwalk.  This will check both
+	 * supervisee rules and supervisor rules at each path component.
+	 */
+	struct path_access_check_data data = {
+		.domain = domain,
+		.path = &path,
+		.access_request_parent1 = handled,
+		.layer_masks_parent1 = &layer_masks,
+	};
+	allowed = check_paths_supervised(&data);
+
+	path_put(&path);
+
+	/*
+	 * Compute deny_masks and quiet_accesses for proper audit logging.
+	 * These reflect the current state after checking supervisor rules.
+	 */
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+	if (!allowed && (out_deny_masks || out_quiet_access)) {
+		deny_masks_t deny_masks = 0;
+		access_mask_t quiet_access = 0;
+
+		deny_masks =
+			landlock_get_deny_masks(_LANDLOCK_ACCESS_FS_OPTIONAL,
+						access_request, &layer_masks);
+		quiet_access = landlock_get_quiet_optional_accesses(
+			_LANDLOCK_ACCESS_FS_OPTIONAL, deny_masks, &layer_masks);
+
+		if (out_deny_masks)
+			*out_deny_masks = deny_masks;
+		if (out_quiet_access)
+			*out_quiet_access = quiet_access;
+	}
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+
+	return allowed;
+}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
 static int hook_file_truncate(struct file *const file)
 {
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+	/* Initialize from file, may be updated by supervisor check */
+	deny_masks_t deny_masks = landlock_file(file)->deny_masks;
+	access_mask_t quiet_access =
+		landlock_file(file)->quiet_optional_accesses;
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+
 	/*
 	 * Allows truncation if the truncate right was available at the time of
 	 * opening the file, to get a consistent access check as for read, write
@@ -1940,6 +2224,18 @@ static int hook_file_truncate(struct file *const file)
 	if (landlock_file(file)->allowed_access & LANDLOCK_ACCESS_FS_TRUNCATE)
 		return 0;
 
+	/*
+	 * Truncate was denied at open time.  Check if a supervisor ruleset
+	 * now allows it - this enables dynamic rule updates to take effect
+	 * for already-opened files.
+	 */
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (check_supervisor_optional_access_recheck(
+		    file, LANDLOCK_ACCESS_FS_TRUNCATE, &deny_masks,
+		    &quiet_access))
+		return 0;
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
 	landlock_log_denial(landlock_cred(file->f_cred), &(struct landlock_request) {
 		.type = LANDLOCK_REQUEST_FS_ACCESS,
 		.audit = {
@@ -1949,8 +2245,8 @@ static int hook_file_truncate(struct file *const file)
 		.all_existing_optional_access = _LANDLOCK_ACCESS_FS_OPTIONAL,
 		.access = LANDLOCK_ACCESS_FS_TRUNCATE,
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
-		.deny_masks = landlock_file(file)->deny_masks,
-		.quiet_optional_accesses = landlock_file(file)->quiet_optional_accesses,
+		.deny_masks = deny_masks,
+		.quiet_optional_accesses = quiet_access,
 #endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 	});
 	return -EACCES;
@@ -1960,6 +2256,12 @@ static int hook_file_ioctl_common(const struct file *const file,
 				  const unsigned int cmd, const bool is_compat)
 {
 	access_mask_t allowed_access = landlock_file(file)->allowed_access;
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+	/* Initialize from file, may be updated by supervisor check */
+	deny_masks_t deny_masks = landlock_file(file)->deny_masks;
+	access_mask_t quiet_access =
+		landlock_file(file)->quiet_optional_accesses;
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 
 	/*
 	 * It is the access rights at the time of opening the file which
@@ -1977,6 +2279,18 @@ static int hook_file_ioctl_common(const struct file *const file,
 				  is_masked_device_ioctl(cmd))
 		return 0;
 
+	/*
+	 * IOCTL was denied at open time.  Check if a supervisor ruleset
+	 * now allows it - this enables dynamic rule updates to take effect
+	 * for already-opened files.
+	 */
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (check_supervisor_optional_access_recheck(
+		    file, LANDLOCK_ACCESS_FS_IOCTL_DEV, &deny_masks,
+		    &quiet_access))
+		return 0;
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
 	landlock_log_denial(landlock_cred(file->f_cred), &(struct landlock_request) {
 		.type = LANDLOCK_REQUEST_FS_ACCESS,
 		.audit = {
@@ -1989,8 +2303,8 @@ static int hook_file_ioctl_common(const struct file *const file,
 		.all_existing_optional_access = _LANDLOCK_ACCESS_FS_OPTIONAL,
 		.access = LANDLOCK_ACCESS_FS_IOCTL_DEV,
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
-		.deny_masks = landlock_file(file)->deny_masks,
-		.quiet_optional_accesses = landlock_file(file)->quiet_optional_accesses,
+		.deny_masks = deny_masks,
+		.quiet_optional_accesses = quiet_access,
 #endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 	});
 	return -EACCES;

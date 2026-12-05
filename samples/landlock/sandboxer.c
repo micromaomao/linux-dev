@@ -570,7 +570,7 @@ static int add_quiet_access(const char *const env_var,
 	return 0;
 }
 
-#define LANDLOCK_ABI_LAST 12
+#define LANDLOCK_ABI_LAST 13
 
 #define XSTR(s) #s
 #define STR(s) XSTR(s)
@@ -786,6 +786,12 @@ int main(const int argc, char *const argv[], char *const *const envp)
 			"to leverage Landlock features "
 			"provided by ABI version %d (instead of %d).\n",
 			LANDLOCK_ABI_LAST, abi);
+		__attribute__((fallthrough));
+	case 12:
+		/*
+		 * Supervisor support added in ABI 13 (which is not supported by this
+		 * sandboxer, so no changes needed)
+		 */
 		__attribute__((fallthrough));
 	case LANDLOCK_ABI_LAST:
 		break;

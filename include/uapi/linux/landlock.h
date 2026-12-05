@@ -10,6 +10,7 @@
 #ifndef _UAPI_LINUX_LANDLOCK_H
 #define _UAPI_LINUX_LANDLOCK_H
 
+#include <linux/ioctl.h>
 #include <linux/types.h>
 
 /**
@@ -96,10 +97,22 @@ struct landlock_ruleset_attr {
  *
  * %LANDLOCK_CREATE_RULESET_ERRATA
  *     Get a bitmask of fixed issues for the current Landlock ABI version.
+ *
+ * %LANDLOCK_CREATE_RULESET_SUPERVISOR
+ *     Create a supervisor ruleset.  A supervisor ruleset is used to create
+ *     mutable domains where a supervisor process can modify Landlock rules
+ *     in the domain even after it is applied to other processes.  The
+ *     returned file descriptor cannot be passed to
+ *     landlock_restrict_self() directly, but can be used to obtain a
+ *     supervisee ruleset via the %LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET
+ *     ioctl, which can then be passed to landlock_restrict_self().
+ *     Rules added to the supervisor ruleset take effect only after they
+ *     are committed with the %LANDLOCK_IOCTL_COMMIT ioctl.
  */
 /* clang-format off */
 #define LANDLOCK_CREATE_RULESET_VERSION			(1U << 0)
 #define LANDLOCK_CREATE_RULESET_ERRATA			(1U << 1)
+#define LANDLOCK_CREATE_RULESET_SUPERVISOR		(1U << 2)
 /* clang-format on */
 
 /**
@@ -129,10 +142,17 @@ struct landlock_ruleset_attr {
  *     allowed_access in the passed in rule_attr.  When this flag is
  *     present, the caller is also allowed to pass in an empty
  *     allowed_access.
+ *
+ * %LANDLOCK_ADD_RULE_INTERSECT
+ *     Instead of adding to the existing access rights for a rule, intersect
+ *     the existing access rights with the specified access rights.  If the
+ *     result is zero, the rule is removed.  This can be used to remove rules
+ *     or reduce access rights on supervisor rulesets.
  */
 
 /* clang-format off */
 #define LANDLOCK_ADD_RULE_QUIET			(1U << 0)
+#define LANDLOCK_ADD_RULE_INTERSECT		(1U << 1)
 /* clang-format on */
 
 /**
@@ -627,5 +647,29 @@ struct landlock_capability_attr {
  */
 #define LANDLOCK_PERMISSION_NAMESPACE_USE			(1ULL << 0)
 #define LANDLOCK_PERMISSION_CAPABILITY_USE			(1ULL << 1)
+
+/**
+ * DOC: landlock_ioctls
+ *
+ * Landlock ioctls
+ * ~~~~~~~~~~~~~~~
+ *
+ * %LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET
+ *     Get a supervisee ruleset file descriptor from a supervisor ruleset.
+ *     The supervisor ruleset must have been created with
+ *     %LANDLOCK_CREATE_RULESET_SUPERVISOR.  The returned supervisee ruleset
+ *     can be passed to landlock_restrict_self() to enforce it on the calling
+ *     thread.  The supervisor can then modify the supervisor ruleset and
+ *     commit changes using %LANDLOCK_IOCTL_COMMIT, which will
+ *     affect all domains using this supervisor.
+ *
+ * %LANDLOCK_IOCTL_COMMIT
+ *     Commit pending changes made to a supervisor ruleset.  This
+ *     atomically makes the rules in this ruleset effective in the
+ *     supervised domain.
+ */
+#define LANDLOCK_IOC_MAGIC			'L'
+#define LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET	_IO(LANDLOCK_IOC_MAGIC, 0x20)
+#define LANDLOCK_IOCTL_COMMIT			_IO(LANDLOCK_IOC_MAGIC, 0x21)
 
 #endif /* _UAPI_LINUX_LANDLOCK_H */

@@ -97,34 +97,6 @@ void landlock_put_domain_deferred(struct landlock_domain *const domain)
 	}
 }
 
-/* The returned access has the same lifetime as the domain. */
-static const struct landlock_rule *
-find_rule(const struct landlock_domain *const domain,
-	  const struct landlock_id id)
-{
-	const struct rb_root *root;
-	const struct rb_node *node;
-
-	root = landlock_get_rule_root((struct landlock_rules *)&domain->rules,
-				      id.type);
-	if (IS_ERR(root))
-		return NULL;
-	node = root->rb_node;
-
-	while (node) {
-		struct landlock_rule *this =
-			rb_entry(node, struct landlock_rule, node);
-
-		if (this->key.data == id.key.data)
-			return this;
-		if (this->key.data < id.key.data)
-			node = node->rb_right;
-		else
-			node = node->rb_left;
-	}
-	return NULL;
-}
-
 /**
  * landlock_unmask_layers - Remove the access rights in @masks which are
  *                          granted by a matching rule
@@ -152,7 +124,7 @@ bool landlock_unmask_layers(const struct landlock_domain *const domain,
 	if (!masks)
 		return true;
 
-	rule = find_rule(domain, id);
+	rule = landlock_find_rule(&domain->rules, id);
 	if (!rule)
 		return false;
 
@@ -302,7 +274,7 @@ static int merge_tree(struct landlock_domain *const dst,
 		layers[0].flags = walker_rule->layers[0].flags;
 
 		err = landlock_store_rule(&dst->rules, id, &layers,
-					  ARRAY_SIZE(layers));
+					  ARRAY_SIZE(layers), false);
 		if (err)
 			return err;
 	}
@@ -346,37 +318,6 @@ static int merge_ruleset(struct landlock_domain *const dst,
 	return 0;
 }
 
-static int inherit_tree(struct landlock_domain *const parent,
-			struct landlock_domain *const child,
-			const enum landlock_key_type key_type)
-{
-	struct landlock_rule *walker_rule, *next_rule;
-	struct rb_root *parent_root;
-	int err = 0;
-
-	might_sleep();
-
-	parent_root = landlock_get_rule_root(&parent->rules, key_type);
-	if (IS_ERR(parent_root))
-		return PTR_ERR(parent_root);
-
-	/* Copies the @parent inode or network tree. */
-	rbtree_postorder_for_each_entry_safe(walker_rule, next_rule,
-					     parent_root, node) {
-		const struct landlock_id id = {
-			.key = walker_rule->key,
-			.type = key_type,
-		};
-
-		err = landlock_store_rule(&child->rules, id,
-					  &walker_rule->layers,
-					  walker_rule->num_layers);
-		if (err)
-			return err;
-	}
-	return err;
-}
-
 static int inherit_ruleset(struct landlock_domain *const parent,
 			   struct landlock_domain *const child)
 {
@@ -386,17 +327,9 @@ static int inherit_ruleset(struct landlock_domain *const parent,
 	if (!parent)
 		return 0;
 
-	/* Copies the @parent inode tree. */
-	err = inherit_tree(parent, child, LANDLOCK_KEY_INODE);
+	err = landlock_copy_rules(&child->rules, &parent->rules);
 	if (err)
 		return err;
-
-#if IS_ENABLED(CONFIG_INET)
-	/* Copies the @parent network port tree. */
-	err = inherit_tree(parent, child, LANDLOCK_KEY_NET_PORT);
-	if (err)
-		return err;
-#endif /* IS_ENABLED(CONFIG_INET) */
 
 	if (WARN_ON_ONCE(child->num_layers <= parent->num_layers))
 		return -EINVAL;
@@ -468,6 +401,33 @@ landlock_merge_ruleset(struct landlock_domain *const parent,
 	err = inherit_ruleset(parent, new_dom);
 	if (err)
 		return ERR_PTR(err);
+
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (parent && parent->hierarchy->has_supervisor)
+		new_dom->hierarchy->has_supervisor = true;
+
+	if (ruleset->supervisor) {
+		/*
+		 * Do not allowing applying a supervisor that is already applied in
+		 * an earlier layer.
+		 */
+		if (parent && parent->hierarchy->has_supervisor) {
+			struct landlock_hierarchy *parent_hierarchy;
+
+			for (parent_hierarchy = parent->hierarchy;
+			     parent_hierarchy;
+			     parent_hierarchy = parent_hierarchy->parent) {
+				if (parent_hierarchy->supervisor ==
+				    ruleset->supervisor)
+					return ERR_PTR(-EINVAL);
+			}
+		}
+
+		landlock_get_supervisor(ruleset->supervisor);
+		new_dom->hierarchy->supervisor = ruleset->supervisor;
+		new_dom->hierarchy->has_supervisor = true;
+	}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 
 	/* ...and including @ruleset. */
 	err = merge_ruleset(new_dom, ruleset);
@@ -796,6 +756,103 @@ static void test_get_fs_access_mask(struct kunit *const test)
 				    "layer %zu", i);
 }
 
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+
+#include <linux/iopoll.h>
+
+static struct landlock_domain *
+lock_and_merge_ruleset(struct landlock_domain *parent,
+		       struct landlock_ruleset *ruleset)
+{
+	guard(mutex)(&ruleset->lock);
+	return landlock_merge_ruleset(parent, ruleset);
+}
+
+static void test_hierarchy_supervisor(struct kunit *const test)
+{
+	struct landlock_ruleset *ruleset __free(landlock_put_ruleset) = NULL;
+	struct landlock_ruleset *supervised_ruleset __free(
+		landlock_put_ruleset) = NULL;
+	struct landlock_domain *parent __free(landlock_put_domain) = NULL;
+	struct landlock_domain *child __free(landlock_put_domain) = NULL;
+	struct landlock_domain *child2 __free(landlock_put_domain) = NULL;
+	struct landlock_domain *sibling __free(landlock_put_domain) = NULL;
+	struct landlock_supervisor *supervisor;
+
+	ruleset =
+		landlock_create_ruleset(LANDLOCK_ACCESS_FS_READ_FILE, 0, 0, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ruleset);
+	supervised_ruleset =
+		landlock_create_ruleset(LANDLOCK_ACCESS_FS_READ_FILE, 0, 0, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, supervised_ruleset);
+	supervisor = landlock_create_supervisor();
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, supervisor);
+	supervised_ruleset->supervisor = supervisor;
+
+	parent = lock_and_merge_ruleset(NULL, ruleset);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, parent);
+	KUNIT_EXPECT_FALSE(test, parent->hierarchy->has_supervisor);
+
+	child = lock_and_merge_ruleset(parent, supervised_ruleset);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, child);
+	KUNIT_EXPECT_TRUE(test, child->hierarchy->has_supervisor);
+	KUNIT_EXPECT_PTR_EQ(test, supervisor, child->hierarchy->supervisor);
+	KUNIT_EXPECT_EQ(test, 2, refcount_read(&supervisor->usage));
+
+	child2 = lock_and_merge_ruleset(child, ruleset);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, child2);
+	KUNIT_EXPECT_TRUE(test, child2->hierarchy->has_supervisor);
+	KUNIT_EXPECT_PTR_EQ(test, NULL, child2->hierarchy->supervisor);
+	KUNIT_EXPECT_PTR_EQ(test, child->hierarchy, child2->hierarchy->parent);
+	KUNIT_EXPECT_EQ(test, 2, refcount_read(&supervisor->usage));
+
+	sibling = lock_and_merge_ruleset(parent, ruleset);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sibling);
+	KUNIT_EXPECT_FALSE(test, sibling->hierarchy->has_supervisor);
+	KUNIT_EXPECT_PTR_EQ(test, NULL, sibling->hierarchy->supervisor);
+
+	landlock_put_domain(child);
+	child = NULL;
+	// The landlock_hierarchy of child is still alive due to child2 and has
+	// the supervisor.
+	KUNIT_EXPECT_EQ(test, 2, refcount_read(&supervisor->usage));
+
+	landlock_put_domain(child2);
+	child2 = NULL;
+	KUNIT_EXPECT_EQ(test, 1, refcount_read(&supervisor->usage));
+}
+
+static void test_hierarchy_deferred_supervisor_free(struct kunit *const test)
+{
+	struct landlock_ruleset *ruleset __free(landlock_put_ruleset) = NULL;
+	struct landlock_domain *domain;
+	struct landlock_supervisor *supervisor;
+	unsigned int usage;
+	int err;
+
+	ruleset =
+		landlock_create_ruleset(LANDLOCK_ACCESS_FS_READ_FILE, 0, 0, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ruleset);
+	supervisor = landlock_create_supervisor();
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, supervisor);
+	ruleset->supervisor = supervisor;
+	domain = lock_and_merge_ruleset(NULL, ruleset);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, domain);
+	KUNIT_EXPECT_TRUE(test, domain->hierarchy->has_supervisor);
+	KUNIT_EXPECT_EQ(test, 2, refcount_read(&supervisor->usage));
+
+	scoped_guard(rcu) {
+		landlock_put_domain_deferred(domain);
+		KUNIT_EXPECT_EQ(test, 2, refcount_read(&supervisor->usage));
+	}
+
+	err = read_poll_timeout(refcount_read, usage, usage == 1, 1000,
+				USEC_PER_SEC, false, &supervisor->usage);
+	KUNIT_EXPECT_EQ(test, 0, err);
+}
+
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
 #endif /* CONFIG_SECURITY_LANDLOCK_KUNIT_TEST */
 
 #ifdef CONFIG_SECURITY_LANDLOCK_KUNIT_TEST
@@ -805,6 +862,10 @@ static struct kunit_case test_cases[] = {
 	KUNIT_CASE(test_get_layer_deny_mask),
 	KUNIT_CASE(test_landlock_get_deny_masks),
 	KUNIT_CASE(test_get_fs_access_mask),
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	KUNIT_CASE(test_hierarchy_supervisor),
+	KUNIT_CASE(test_hierarchy_deferred_supervisor_free),
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 	{}
 	/* clang-format on */
 };
