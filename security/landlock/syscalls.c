@@ -685,12 +685,21 @@ static int add_rule_namespace(struct landlock_ruleset *const ruleset,
 	quiet_types = ns_attr.quiet_namespace_types & CLONE_NS_ALL;
 
 	mutex_lock(&ruleset->lock);
-	ruleset->layer.allowed.ns_types |=
-		landlock_ns_types_to_bits(allowed_types);
+	if (intersect) {
+		ruleset->layer.allowed.ns_types &=
+			landlock_ns_types_to_bits(allowed_types);
 #ifdef CONFIG_SECURITY_LANDLOCK_LOG
-	ruleset->quiet_permission.ns_types |=
-		landlock_ns_types_to_bits(quiet_types);
+		ruleset->quiet_permission.ns_types &=
+			landlock_ns_types_to_bits(quiet_types);
 #endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+	} else {
+		ruleset->layer.allowed.ns_types |=
+			landlock_ns_types_to_bits(allowed_types);
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+		ruleset->quiet_permission.ns_types |=
+			landlock_ns_types_to_bits(quiet_types);
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
+	}
 #ifdef CONFIG_TRACEPOINTS
 	ruleset->version++;
 #endif /* CONFIG_TRACEPOINTS */
