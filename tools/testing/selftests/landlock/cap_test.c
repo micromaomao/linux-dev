@@ -1482,6 +1482,63 @@ static int add_cap_rule_flags(int ruleset_fd, __u64 allowed, __u64 quiet,
 				 flags);
 }
 
+TEST(cap_intersect_rules)
+{
+	int ruleset_fd;
+
+	disable_caps(_metadata);
+
+	/* Isolate successful sethostname() calls. */
+	set_cap(_metadata, CAP_SYS_ADMIN);
+	ASSERT_EQ(0, unshare(CLONE_NEWUTS));
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+
+	/*
+	 * Layer 1: grant SYS_CHROOT | SYS_ADMIN, then partially intersect with
+	 * SYS_CHROOT | SETPCAP.
+	 */
+	ruleset_fd = create_cap_ruleset();
+	ASSERT_LE(0, ruleset_fd);
+	ASSERT_EQ(0, add_cap_rule_full(ruleset_fd,
+				       (1ULL << CAP_SYS_CHROOT) |
+					       (1ULL << CAP_SYS_ADMIN),
+				       0));
+	ASSERT_EQ(0, add_cap_rule_flags(ruleset_fd,
+					(1ULL << CAP_SYS_CHROOT) |
+						(1ULL << CAP_SETPCAP),
+					0, LANDLOCK_ADD_RULE_INTERSECT));
+	enforce_ruleset(_metadata, ruleset_fd);
+	ASSERT_EQ(0, close(ruleset_fd));
+
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(0, chroot("/"));
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+
+	set_cap(_metadata, CAP_SYS_ADMIN);
+	EXPECT_EQ(-1, sethostname("test", 4));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+
+	set_cap(_metadata, CAP_SETPCAP);
+	EXPECT_EQ(-1, add_inheritable_cap(CAP_NET_RAW));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SETPCAP);
+
+	/* Layer 2: grant SYS_CHROOT, then intersect with 0 to clear it. */
+	ruleset_fd = create_cap_ruleset();
+	ASSERT_LE(0, ruleset_fd);
+	ASSERT_EQ(0, add_cap_rule(ruleset_fd, CAP_SYS_CHROOT));
+	ASSERT_EQ(0, add_cap_rule_flags(ruleset_fd, 0, 0,
+					LANDLOCK_ADD_RULE_INTERSECT));
+	enforce_ruleset(_metadata, ruleset_fd);
+	ASSERT_EQ(0, close(ruleset_fd));
+
+	set_cap(_metadata, CAP_SYS_CHROOT);
+	EXPECT_EQ(-1, chroot("/"));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_CHROOT);
+}
+
 FIXTURE(supervisor_cap)
 {
 	int sup1_fd;

@@ -2509,6 +2509,68 @@ TEST_F(ipv4_tcp, port_endianness)
 	test_bind_and_connect(_metadata, &self->srv1, false, false);
 }
 
+TEST_F(ipv4_tcp, intersect_rules)
+{
+	const struct landlock_ruleset_attr ruleset_attr = {
+		.handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP |
+				      LANDLOCK_ACCESS_NET_CONNECT_TCP,
+	};
+	const struct landlock_net_port_attr both_p0 = {
+		.allowed_access = LANDLOCK_ACCESS_NET_BIND_TCP |
+				  LANDLOCK_ACCESS_NET_CONNECT_TCP,
+		.port = self->srv0.port,
+	};
+	const struct landlock_net_port_attr both_p1 = {
+		.allowed_access = LANDLOCK_ACCESS_NET_BIND_TCP |
+				  LANDLOCK_ACCESS_NET_CONNECT_TCP,
+		.port = self->srv1.port,
+	};
+	const struct landlock_net_port_attr unhandled = {
+		.allowed_access = LANDLOCK_ACCESS_NET_BIND_UDP,
+		.port = self->srv0.port,
+	};
+	const struct landlock_net_port_attr keep_bind_p0 = {
+		.allowed_access = LANDLOCK_ACCESS_NET_BIND_TCP,
+		.port = self->srv0.port,
+	};
+	const struct landlock_net_port_attr clear_p1 = {
+		.allowed_access = 0,
+		.port = self->srv1.port,
+	};
+	int ruleset_fd;
+
+	ruleset_fd =
+		landlock_create_ruleset(&ruleset_attr, sizeof(ruleset_attr), 0);
+	ASSERT_LE(0, ruleset_fd);
+
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT,
+				       &both_p0, 0));
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT,
+				       &both_p1, 0));
+
+	/* Intersecting with an unhandled access right must fail with EINVAL. */
+	EXPECT_EQ(-1, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT,
+					&unhandled,
+					LANDLOCK_ADD_RULE_INTERSECT));
+	EXPECT_EQ(EINVAL, errno);
+
+	/* Partial intersect on srv0: keep BIND_TCP, drop CONNECT_TCP. */
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT,
+				       &keep_bind_p0,
+				       LANDLOCK_ADD_RULE_INTERSECT));
+
+	/* Full intersect on srv1: drop both BIND_TCP and CONNECT_TCP. */
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT,
+				       &clear_p1,
+				       LANDLOCK_ADD_RULE_INTERSECT));
+
+	enforce_ruleset(_metadata, ruleset_fd);
+	ASSERT_EQ(0, close(ruleset_fd));
+
+	test_bind_and_connect(_metadata, &self->srv0, false, true);
+	test_bind_and_connect(_metadata, &self->srv1, true, true);
+}
+
 TEST_F(ipv4_tcp, with_fs)
 {
 	const struct landlock_ruleset_attr ruleset_attr_fs_net = {
