@@ -2315,6 +2315,250 @@ TEST_F(ns_audit, quiet_parent_only_denying_layer)
 	EXPECT_EQ(0, records.access);
 }
 
+static int add_ns_rule_flags(int ruleset_fd, __u64 allowed, __u64 quiet,
+			     __u32 flags)
+{
+	const struct landlock_namespace_attr attr = {
+		.permissions = LANDLOCK_PERMISSION_NAMESPACE_USE,
+		.allowed_namespace_types = allowed,
+		.quiet_namespace_types = quiet,
+	};
+
+	return landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NAMESPACE, &attr,
+				 flags);
+}
+
+FIXTURE(supervisor_ns)
+{
+	int sup1_fd;
+	int sup2_fd;
+};
+
+FIXTURE_VARIANT(supervisor_ns)
+{
+	bool two_supervisors;
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_ns, one_supervisor) {
+	/* clang-format on */
+	.two_supervisors = false,
+};
+
+/* clang-format off */
+FIXTURE_VARIANT_ADD(supervisor_ns, two_supervisors) {
+	/* clang-format on */
+	.two_supervisors = true,
+};
+
+FIXTURE_SETUP(supervisor_ns)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_permissions = LANDLOCK_PERMISSION_NAMESPACE_USE,
+	};
+	int supervisee_fd;
+
+	disable_caps(_metadata);
+	self->sup1_fd = -1;
+	self->sup2_fd = -1;
+
+	self->sup1_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (self->sup1_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, self->sup1_fd);
+
+	supervisee_fd = ioctl(self->sup1_fd,
+			      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, supervisee_fd);
+	ASSERT_EQ(0, add_ns_rule(supervisee_fd, CLONE_NEWIPC));
+	enforce_ruleset(_metadata, supervisee_fd);
+	ASSERT_EQ(0, close(supervisee_fd));
+
+	if (variant->two_supervisors) {
+		int plain_fd;
+
+		/* Unsupervised middle layer allowing all tested types. */
+		plain_fd = create_ns_ruleset();
+		ASSERT_LE(0, plain_fd);
+		ASSERT_EQ(0, add_ns_rule(plain_fd, CLONE_NEWIPC | CLONE_NEWUTS |
+							   CLONE_NEWNET));
+		enforce_ruleset(_metadata, plain_fd);
+		ASSERT_EQ(0, close(plain_fd));
+
+		self->sup2_fd = landlock_create_ruleset(
+			&attr, sizeof(attr),
+			LANDLOCK_CREATE_RULESET_SUPERVISOR);
+		ASSERT_LE(0, self->sup2_fd);
+
+		supervisee_fd = ioctl(self->sup2_fd,
+				      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+		ASSERT_LE(0, supervisee_fd);
+		ASSERT_EQ(0, add_ns_rule(supervisee_fd, CLONE_NEWIPC));
+		enforce_ruleset(_metadata, supervisee_fd);
+		ASSERT_EQ(0, close(supervisee_fd));
+	}
+}
+
+FIXTURE_TEARDOWN(supervisor_ns)
+{
+	if (self->sup2_fd >= 0)
+		EXPECT_EQ(0, close(self->sup2_fd));
+	if (self->sup1_fd >= 0)
+		EXPECT_EQ(0, close(self->sup1_fd));
+}
+
+TEST_F(supervisor_ns, dynamic_and_intersect)
+{
+	int uts_fd;
+
+	uts_fd = open("/proc/self/ns/uts", O_RDONLY | O_CLOEXEC);
+	ASSERT_LE(0, uts_fd);
+
+	set_cap(_metadata, CAP_SYS_ADMIN);
+
+	/* Statically allowed on supervisee(s); dynamic types still denied. */
+	EXPECT_EQ(0, unshare(CLONE_NEWIPC));
+	EXPECT_EQ(-1, unshare(CLONE_NEWUTS));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(-1, setns(uts_fd, CLONE_NEWUTS));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(-1, unshare(CLONE_NEWNET));
+	EXPECT_EQ(EPERM, errno);
+
+	/* Adding to sup1 without commit must not take effect yet. */
+	ASSERT_EQ(0, add_ns_rule(self->sup1_fd, CLONE_NEWUTS | CLONE_NEWNET));
+	EXPECT_EQ(-1, unshare(CLONE_NEWUTS));
+	EXPECT_EQ(EPERM, errno);
+
+	/* Commit sup1. */
+	ASSERT_EQ(0, ioctl(self->sup1_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	if (variant->two_supervisors) {
+		/* sup2 has not granted UTS/NET yet. */
+		EXPECT_EQ(-1, unshare(CLONE_NEWUTS));
+		EXPECT_EQ(EPERM, errno);
+		EXPECT_EQ(-1, setns(uts_fd, CLONE_NEWUTS));
+		EXPECT_EQ(EPERM, errno);
+
+		ASSERT_EQ(0, add_ns_rule(self->sup2_fd,
+					 CLONE_NEWUTS | CLONE_NEWNET));
+		EXPECT_EQ(-1, unshare(CLONE_NEWUTS));
+		EXPECT_EQ(EPERM, errno);
+		ASSERT_EQ(0, ioctl(self->sup2_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	}
+
+	/* Both UTS (create + enter) and NET are now allowed. */
+	EXPECT_EQ(0, unshare(CLONE_NEWUTS));
+	EXPECT_EQ(0, setns(uts_fd, CLONE_NEWUTS));
+	EXPECT_EQ(0, unshare(CLONE_NEWNET));
+
+	/* Intersect sup1 to keep only UTS; takes effect only after commit. */
+	ASSERT_EQ(0, add_ns_rule_flags(self->sup1_fd, CLONE_NEWUTS, 0,
+				       LANDLOCK_ADD_RULE_INTERSECT));
+	EXPECT_EQ(0, unshare(CLONE_NEWNET));
+
+	ASSERT_EQ(0, ioctl(self->sup1_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	EXPECT_EQ(0, unshare(CLONE_NEWUTS));
+	EXPECT_EQ(0, setns(uts_fd, CLONE_NEWUTS));
+	EXPECT_EQ(-1, unshare(CLONE_NEWNET));
+	EXPECT_EQ(EPERM, errno);
+
+	/* Intersect sup1 to empty clears all dynamic grants; static stays. */
+	ASSERT_EQ(0, add_ns_rule_flags(self->sup1_fd, 0, 0,
+				       LANDLOCK_ADD_RULE_INTERSECT));
+	ASSERT_EQ(0, ioctl(self->sup1_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	EXPECT_EQ(-1, unshare(CLONE_NEWUTS));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(-1, setns(uts_fd, CLONE_NEWUTS));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(0, unshare(CLONE_NEWIPC));
+
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+	EXPECT_EQ(0, close(uts_fd));
+}
+
+TEST_F(ns_audit, supervisor_quiet)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_permissions = LANDLOCK_PERMISSION_NAMESPACE_USE,
+	};
+	struct audit_records records = {};
+	int supervisor_fd, supervisee_fd;
+
+	supervisor_fd = landlock_create_ruleset(
+		&attr, sizeof(attr), LANDLOCK_CREATE_RULESET_SUPERVISOR);
+	if (supervisor_fd < 0 && errno == EOPNOTSUPP)
+		SKIP(return, "Supervisor support is disabled");
+	ASSERT_LE(0, supervisor_fd);
+
+	supervisee_fd = ioctl(supervisor_fd,
+			      LANDLOCK_IOCTL_GET_SUPERVISEE_RULESET, 0);
+	ASSERT_LE(0, supervisee_fd);
+	ASSERT_EQ(0, add_ns_rule_full(supervisee_fd, 0, CLONE_NEWIPC));
+	enforce_ruleset(_metadata, supervisee_fd);
+	ASSERT_EQ(0, close(supervisee_fd));
+
+	set_cap(_metadata, CAP_SYS_ADMIN);
+
+	/* Supervisee quiet suppresses CLONE_NEWIPC immediately. */
+	EXPECT_EQ(-1, unshare(CLONE_NEWIPC));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Unquieted CLONE_NEWUTS denial is logged. */
+	EXPECT_EQ(-1, unshare(CLONE_NEWUTS));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(0, matches_log_ns_create(self->audit_fd, CLONE_NEWUTS));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Adding supervisor quiet rule without commit must not quiet yet. */
+	ASSERT_EQ(0, add_ns_rule_full(supervisor_fd, 0, CLONE_NEWUTS));
+	EXPECT_EQ(-1, unshare(CLONE_NEWUTS));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(0, matches_log_ns_create(self->audit_fd, CLONE_NEWUTS));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* After commit, CLONE_NEWUTS is quieted while CLONE_NEWNET is logged. */
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	EXPECT_EQ(-1, unshare(CLONE_NEWUTS));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	EXPECT_EQ(-1, unshare(CLONE_NEWNET));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(0, matches_log_ns_create(self->audit_fd, CLONE_NEWNET));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Intersect without quiet clears supervisor quiet on commit. */
+	ASSERT_EQ(0, add_ns_rule_flags(supervisor_fd, 0, 0,
+				       LANDLOCK_ADD_RULE_INTERSECT));
+	EXPECT_EQ(-1, unshare(CLONE_NEWUTS));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	ASSERT_EQ(0, ioctl(supervisor_fd, LANDLOCK_IOCTL_COMMIT, 0));
+	EXPECT_EQ(-1, unshare(CLONE_NEWUTS));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(0, matches_log_ns_create(self->audit_fd, CLONE_NEWUTS));
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	/* Supervisee quiet for CLONE_NEWIPC still applies. */
+	EXPECT_EQ(-1, unshare(CLONE_NEWIPC));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(0, audit_count_records(self->audit_fd, &records));
+	EXPECT_EQ(0, records.access);
+
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+	ASSERT_EQ(0, close(supervisor_fd));
+}
+
 /* Trace tests */
 
 /* clang-format off */
