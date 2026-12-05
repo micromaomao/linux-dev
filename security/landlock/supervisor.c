@@ -90,6 +90,10 @@ int landlock_commit_supervisor(struct landlock_ruleset *ruleset)
 		put_committed_supervisor_rules(new_rules);
 		return err;
 	}
+	new_rules->allowed_permission = ruleset->layer.allowed;
+#ifdef CONFIG_SECURITY_LANDLOCK_LOG
+	new_rules->quiet_permission = ruleset->quiet_permission;
+#endif /* CONFIG_SECURITY_LANDLOCK_LOG */
 
 	old_rules = rcu_replace_pointer(supervisor->committed_rules, new_rules,
 					lockdep_is_held(&ruleset->lock));
