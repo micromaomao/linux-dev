@@ -355,6 +355,28 @@ static inline void landlock_get_domain(struct landlock_domain *const domain)
 		refcount_inc(&domain->usage);
 }
 
+static inline bool
+get_permission_allowed(const struct permission_masks *const masks,
+		       const access_mask_t permission_bit, u64 *const allowed)
+{
+	/*
+	 * Current callers pass only permission types with an explicit case
+	 * below.  The default catches a new caller missing its member mask.
+	 */
+	switch (permission_bit) {
+	case LANDLOCK_PERMISSION_NAMESPACE_USE:
+		*allowed = masks->ns_types;
+		return true;
+	case LANDLOCK_PERMISSION_CAPABILITY_USE:
+		*allowed = masks->caps;
+		return true;
+	default:
+		WARN_ONCE(1, "Unknown permission %u\n",
+			  (unsigned int)permission_bit);
+		return false;
+	}
+}
+
 /**
  * landlock_permission_is_denied - Check if a permission request is denied
  *
@@ -366,7 +388,8 @@ static inline void landlock_get_domain(struct landlock_domain *const domain)
  *
  * Iterate from the youngest layer to the oldest.  For each layer that handles
  * @permission_bit, check whether @request_value is present in the layer's
- * allowed bitmask.  Return on the first (youngest) denying layer.
+ * allowed bitmask (or its supervisor's committed allowed bitmask, if any).
+ * Return on the first (youngest) denying layer.
  *
  * Return: The youngest denying layer + 1, or 0 if allowed.
  */
@@ -376,6 +399,11 @@ landlock_permission_is_denied(const struct landlock_domain *const domain,
 			      const u64 request_value)
 {
 	ssize_t layer;
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	const struct landlock_hierarchy *hierarchy = NULL;
+	const bool check_supervisor = domain->hierarchy &&
+				      domain->hierarchy->has_supervisor;
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 
 	BUILD_BUG_ON(sizeof(permission_bit) > sizeof(u32));
 
@@ -383,33 +411,56 @@ landlock_permission_is_denied(const struct landlock_domain *const domain,
 	    WARN_ON_ONCE(hweight64(request_value) != 1))
 		return domain->num_layers;
 
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (check_supervisor)
+		hierarchy = domain->hierarchy;
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
 	for (layer = domain->num_layers - 1; layer >= 0; layer--) {
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+		const struct landlock_hierarchy *cur_hierarchy = hierarchy;
+
+		if (check_supervisor) {
+			if (WARN_ON_ONCE(!hierarchy))
+				return layer + 1;
+			hierarchy = hierarchy->parent;
+		}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 		u64 allowed;
 
 		if (!(domain->layers[layer].handled.permissions &
 		      permission_bit))
 			continue;
 
-		/*
-		 * Current callers pass only permission types with an explicit
-		 * case below.  The default catches a new caller missing its
-		 * member mask.
-		 */
-		switch (permission_bit) {
-		case LANDLOCK_PERMISSION_NAMESPACE_USE:
-			allowed = domain->layers[layer].allowed.ns_types;
-			break;
-		case LANDLOCK_PERMISSION_CAPABILITY_USE:
-			allowed = domain->layers[layer].allowed.caps;
-			break;
-		default:
-			WARN_ONCE(1, "Unknown permission %u\n",
-				  (unsigned int)permission_bit);
+		if (!get_permission_allowed(&domain->layers[layer].allowed,
+					    permission_bit, &allowed))
 			return layer + 1;
-		}
 
-		if (!(allowed & request_value))
-			return layer + 1;
+		if (allowed & request_value)
+			continue;
+
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+		if (cur_hierarchy && cur_hierarchy->supervisor) {
+			scoped_guard(rcu) {
+				const struct landlock_committed_supervisor_rules
+					*committed;
+				u64 sup_allowed;
+
+				committed =
+					landlock_get_supervisor_committed_rules_rcu(
+						cur_hierarchy->supervisor);
+				if (committed &&
+				    get_permission_allowed(
+					    &committed->allowed_permission,
+					    permission_bit, &sup_allowed))
+					allowed |= sup_allowed;
+			}
+			if (allowed & request_value)
+				continue;
+		}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
+		return layer + 1;
 	}
 	return 0;
 }
