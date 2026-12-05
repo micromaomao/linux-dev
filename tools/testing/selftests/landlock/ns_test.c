@@ -2328,6 +2328,45 @@ static int add_ns_rule_flags(int ruleset_fd, __u64 allowed, __u64 quiet,
 				 flags);
 }
 
+TEST(ns_intersect_rules)
+{
+	int ruleset_fd;
+
+	disable_caps(_metadata);
+
+	/* Layer 1: grant UTS | NET, then partially intersect with UTS | IPC. */
+	ruleset_fd = create_ns_ruleset();
+	ASSERT_LE(0, ruleset_fd);
+	ASSERT_EQ(0, add_ns_rule(ruleset_fd, CLONE_NEWUTS | CLONE_NEWNET));
+	ASSERT_EQ(0, add_ns_rule_flags(ruleset_fd, CLONE_NEWUTS | CLONE_NEWIPC,
+				       0, LANDLOCK_ADD_RULE_INTERSECT));
+	enforce_ruleset(_metadata, ruleset_fd);
+	ASSERT_EQ(0, close(ruleset_fd));
+
+	set_cap(_metadata, CAP_SYS_ADMIN);
+	EXPECT_EQ(0, unshare(CLONE_NEWUTS));
+	EXPECT_EQ(-1, unshare(CLONE_NEWNET));
+	EXPECT_EQ(EPERM, errno);
+	EXPECT_EQ(-1, unshare(CLONE_NEWIPC));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+
+	/* Layer 2: grant UTS, then intersect with 0 to clear it completely. */
+	ruleset_fd = create_ns_ruleset();
+	ASSERT_LE(0, ruleset_fd);
+	ASSERT_EQ(0, add_ns_rule(ruleset_fd, CLONE_NEWUTS));
+	ASSERT_EQ(0,
+		  add_ns_rule_flags(ruleset_fd, 0, 0,
+				    LANDLOCK_ADD_RULE_INTERSECT));
+	enforce_ruleset(_metadata, ruleset_fd);
+	ASSERT_EQ(0, close(ruleset_fd));
+
+	set_cap(_metadata, CAP_SYS_ADMIN);
+	EXPECT_EQ(-1, unshare(CLONE_NEWUTS));
+	EXPECT_EQ(EPERM, errno);
+	clear_cap(_metadata, CAP_SYS_ADMIN);
+}
+
 FIXTURE(supervisor_ns)
 {
 	int sup1_fd;

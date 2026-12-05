@@ -2473,6 +2473,70 @@ TEST_F_FORK(layout1, rename_dir)
 	ASSERT_EQ(0, rmdir(dir_s1d3));
 }
 
+TEST_F(layout1, intersect_rules)
+{
+	const struct landlock_ruleset_attr attr = {
+		.handled_access_fs = LANDLOCK_ACCESS_FS_READ_FILE |
+				     LANDLOCK_ACCESS_FS_WRITE_FILE |
+				     LANDLOCK_ACCESS_FS_READ_DIR,
+	};
+	struct landlock_path_beneath_attr unhandled = {
+		.allowed_access = LANDLOCK_ACCESS_FS_EXECUTE,
+	};
+	int ruleset_fd;
+
+	ruleset_fd = landlock_create_ruleset(&attr, sizeof(attr), 0);
+	ASSERT_LE(0, ruleset_fd);
+
+	/* Grant READ_FILE | WRITE_FILE on both dir_s1d1 and dir_s2d1. */
+	add_path_beneath(_metadata, ruleset_fd,
+			 LANDLOCK_ACCESS_FS_READ_FILE |
+				 LANDLOCK_ACCESS_FS_WRITE_FILE,
+			 dir_s1d1, 0);
+	add_path_beneath(_metadata, ruleset_fd,
+			 LANDLOCK_ACCESS_FS_READ_FILE |
+				 LANDLOCK_ACCESS_FS_WRITE_FILE,
+			 dir_s2d1, 0);
+
+	/* Intersecting with an unhandled access right must fail with EINVAL. */
+	unhandled.parent_fd = open(dir_s1d1, O_PATH | O_CLOEXEC);
+	ASSERT_LE(0, unhandled.parent_fd);
+	EXPECT_EQ(-1, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_PATH_BENEATH,
+					&unhandled,
+					LANDLOCK_ADD_RULE_INTERSECT));
+	EXPECT_EQ(EINVAL, errno);
+	ASSERT_EQ(0, close(unhandled.parent_fd));
+
+	/* Intersecting an absent path must succeed without granting access. */
+	add_path_beneath(_metadata, ruleset_fd, LANDLOCK_ACCESS_FS_READ_FILE,
+			 dir_s3d1, LANDLOCK_ADD_RULE_INTERSECT);
+
+	/*
+	 * Partial intersect on dir_s1d1: keeps READ_FILE, drops WRITE_FILE,
+	 * and must not add previously ungranted READ_DIR.
+	 */
+	add_path_beneath(_metadata, ruleset_fd,
+			 LANDLOCK_ACCESS_FS_READ_FILE |
+				 LANDLOCK_ACCESS_FS_READ_DIR,
+			 dir_s1d1, LANDLOCK_ADD_RULE_INTERSECT);
+
+	/* Full intersect on dir_s2d1: clears the entire rule. */
+	add_path_beneath(_metadata, ruleset_fd, 0, dir_s2d1,
+			 LANDLOCK_ADD_RULE_INTERSECT);
+
+	enforce_ruleset(_metadata, ruleset_fd);
+	ASSERT_EQ(0, close(ruleset_fd));
+
+	EXPECT_EQ(0, test_open(file1_s1d1, O_RDONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s1d1, O_WRONLY));
+	EXPECT_EQ(EACCES, test_open(dir_s1d1, O_RDONLY | O_DIRECTORY));
+
+	EXPECT_EQ(EACCES, test_open(file1_s2d1, O_RDONLY));
+	EXPECT_EQ(EACCES, test_open(file1_s2d1, O_WRONLY));
+
+	EXPECT_EQ(EACCES, test_open(file1_s3d1, O_RDONLY));
+}
+
 TEST_F(layout1, supervisor_access_check_basic)
 {
 	const struct landlock_ruleset_attr ruleset_attr = {
