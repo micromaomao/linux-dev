@@ -198,8 +198,10 @@ TEST_F(trace_fs, add_rule_path_beneath)
 	struct landlock_path_beneath_attr path_beneath = {
 		.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE,
 	};
-	char *buf, field_buf[64];
+	char *buf, field_buf[256];
 	int ruleset_fd, count;
+	const char *version_1 =
+		REGEX_ADD_RULE_PATH_BENEATH_VERSION(TRACE_TASK, "1");
 
 	ruleset_fd =
 		landlock_create_ruleset(&ruleset_attr, sizeof(ruleset_attr), 0);
@@ -216,8 +218,7 @@ TEST_F(trace_fs, add_rule_path_beneath)
 	buf = tracefs_read_buf();
 	ASSERT_NE(NULL, buf);
 
-	count = tracefs_count_matches(buf,
-				      REGEX_ADD_RULE_PATH_BENEATH(TRACE_TASK));
+	count = tracefs_count_matches(buf, version_1);
 	EXPECT_EQ(1, count)
 	{
 		TH_LOG("Expected 1 add_rule_path_beneath event, got %d\n%s",
@@ -225,21 +226,85 @@ TEST_F(trace_fs, add_rule_path_beneath)
 	}
 
 	/* Ruleset ID should be non-zero. */
-	ASSERT_EQ(0, tracefs_extract_field(
-			     buf, REGEX_ADD_RULE_PATH_BENEATH(TRACE_TASK),
-			     "ruleset", field_buf, sizeof(field_buf)));
-	EXPECT_STRNE("0", field_buf);
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "ruleset", field_buf,
+					   sizeof(field_buf)));
+	EXPECT_STRNE("0.1", field_buf);
 
 	/* Access rights should be non-zero. */
-	ASSERT_EQ(0, tracefs_extract_field(
-			     buf, REGEX_ADD_RULE_PATH_BENEATH(TRACE_TASK),
-			     "access_rights", field_buf, sizeof(field_buf)));
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "access_rights",
+					   field_buf, sizeof(field_buf)));
 	EXPECT_STRNE("", field_buf);
 
+	/* No flags were passed. */
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "flags", field_buf,
+					   sizeof(field_buf)));
+	EXPECT_STREQ("", field_buf);
+
 	/* Path should be /usr. */
-	ASSERT_EQ(0, tracefs_extract_field(
-			     buf, REGEX_ADD_RULE_PATH_BENEATH(TRACE_TASK),
-			     "path", field_buf, sizeof(field_buf)));
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "path", field_buf,
+					   sizeof(field_buf)));
+	EXPECT_STREQ("/usr", field_buf);
+
+	free(buf);
+}
+
+TEST_F(trace_fs, add_rule_path_beneath_flags)
+{
+	const struct landlock_ruleset_attr ruleset_attr = {
+		.handled_access_fs = LANDLOCK_ACCESS_FS_READ_FILE |
+				     LANDLOCK_ACCESS_FS_WRITE_FILE,
+		.quiet_access_fs = LANDLOCK_ACCESS_FS_WRITE_FILE,
+	};
+	struct landlock_path_beneath_attr path_beneath = {
+		.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE,
+	};
+	char *buf, field_buf[256];
+	int ruleset_fd, count;
+	const char *version_1 =
+		REGEX_ADD_RULE_PATH_BENEATH_VERSION(TRACE_TASK, "1");
+
+	ruleset_fd =
+		landlock_create_ruleset(&ruleset_attr, sizeof(ruleset_attr), 0);
+	ASSERT_LE(0, ruleset_fd);
+
+	path_beneath.parent_fd = open("/usr", O_PATH | O_DIRECTORY | O_CLOEXEC);
+	ASSERT_LE(0, path_beneath.parent_fd);
+
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_PATH_BENEATH,
+				       &path_beneath, LANDLOCK_ADD_RULE_QUIET));
+	ASSERT_EQ(0, close(path_beneath.parent_fd));
+	ASSERT_EQ(0, close(ruleset_fd));
+
+	buf = tracefs_read_buf();
+	ASSERT_NE(NULL, buf);
+
+	count = tracefs_count_matches(buf, version_1);
+	ASSERT_EQ(1, count)
+	{
+		TH_LOG("Expected 1 add_rule_path_beneath event, got %d\n%s",
+		       count, buf);
+	}
+
+	/* Ruleset ID should be non-zero. */
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "ruleset", field_buf,
+					   sizeof(field_buf)));
+	EXPECT_STRNE("0.1", field_buf);
+
+	/* Access rights should contain READ_FILE. */
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "access_rights",
+					   field_buf, sizeof(field_buf)));
+	EXPECT_NE(NULL, strstr(field_buf, "read_file"));
+	/* And it should not contain the quieted WRITE_FILE. */
+	EXPECT_EQ(NULL, strstr(field_buf, "write_file"));
+
+	/* Flags should contain quiet. */
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "flags", field_buf,
+					   sizeof(field_buf)));
+	EXPECT_STREQ("quiet", field_buf);
+
+	/* Path should be /usr. */
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "path", field_buf,
+					   sizeof(field_buf)));
 	EXPECT_STREQ("/usr", field_buf);
 
 	free(buf);
