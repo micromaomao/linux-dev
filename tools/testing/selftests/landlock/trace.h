@@ -117,7 +117,8 @@
 	"ruleset=[0-9a-f]\\+\\." version " "            \
 	"permissions=[a-z._|]* "                        \
 	"allowed_namespace_types=0x[0-9a-f]\\+ "        \
-	"quiet_namespace_types=0x[0-9a-f]\\+$"
+	"quiet_namespace_types=0x[0-9a-f]\\+ "          \
+	"flags=[a-z_|]*$"
 
 #define REGEX_ADD_RULE_NAMESPACE(task) \
 	REGEX_ADD_RULE_NAMESPACE_VERSION(task, "[0-9]\\+")
@@ -128,7 +129,8 @@
 	"ruleset=[0-9a-f]\\+\\." version " "             \
 	"permissions=[a-z._|]* "                         \
 	"allowed_capabilities=0x[0-9a-f]\\+ "            \
-	"quiet_capabilities=0x[0-9a-f]\\+$"
+	"quiet_capabilities=0x[0-9a-f]\\+ "              \
+	"flags=[a-z_|]*$"
 
 #define REGEX_ADD_RULE_CAPABILITY(task) \
 	REGEX_ADD_RULE_CAPABILITY_VERSION(task, "[0-9]\\+")

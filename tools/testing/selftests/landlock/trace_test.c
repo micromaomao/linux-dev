@@ -931,10 +931,12 @@ TEST_F(trace, add_rule_net_port_fields)
 	int ruleset_fd;
 	char *buf;
 	char field[64];
-	const char *version_1 =
+	const char *const version_1 =
 		REGEX_ADD_RULE_NET_PORT_VERSION(TRACE_TASK, "1");
-	const char *version_2 =
+	const char *const version_2 =
 		REGEX_ADD_RULE_NET_PORT_VERSION(TRACE_TASK, "2");
+	const char *const version_3 =
+		REGEX_ADD_RULE_NET_PORT_VERSION(TRACE_TASK, "3");
 
 	ruleset_fd =
 		landlock_create_ruleset(&ruleset_attr, sizeof(ruleset_attr), 0);
@@ -947,15 +949,19 @@ TEST_F(trace, add_rule_net_port_fields)
 				       &net_port, 0));
 	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT,
 				       &net_port, LANDLOCK_ADD_RULE_QUIET));
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT,
+				       &net_port,
+				       LANDLOCK_ADD_RULE_QUIET |
+					       LANDLOCK_ADD_RULE_INTERSECT));
 	close(ruleset_fd);
 
 	buf = tracefs_read_buf();
 	ASSERT_NE(NULL, buf);
 
-	EXPECT_EQ(2, tracefs_count_matches(buf,
+	EXPECT_EQ(3, tracefs_count_matches(buf,
 					   REGEX_ADD_RULE_NET_PORT(TRACE_TASK)))
 	{
-		TH_LOG("Expected 2 add_rule_net_port events\n%s", buf);
+		TH_LOG("Expected 3 add_rule_net_port events\n%s", buf);
 	}
 
 	/*
@@ -988,6 +994,15 @@ TEST_F(trace, add_rule_net_port_fields)
 	ASSERT_EQ(0, tracefs_extract_field(buf, version_2, "flags", field,
 					   sizeof(field)));
 	EXPECT_STREQ("quiet", field);
+
+	/* Third add has correct access rights and flags. */
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_3, "access_rights",
+					   field, sizeof(field)));
+	EXPECT_STREQ("bind_tcp|connect_tcp|bind_udp|connect_send_udp", field);
+
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_3, "flags", field,
+					   sizeof(field)));
+	EXPECT_STREQ("quiet|intersect", field);
 
 	free(buf);
 }

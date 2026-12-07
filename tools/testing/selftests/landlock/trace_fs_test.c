@@ -260,8 +260,12 @@ TEST_F(trace_fs, add_rule_path_beneath_flags)
 	};
 	char *buf, field_buf[256];
 	int ruleset_fd, count;
-	const char *version_1 =
+	const char *const version_1 =
 		REGEX_ADD_RULE_PATH_BENEATH_VERSION(TRACE_TASK, "1");
+	const char *const version_2 =
+		REGEX_ADD_RULE_PATH_BENEATH_VERSION(TRACE_TASK, "2");
+	const char *const version_3 =
+		REGEX_ADD_RULE_PATH_BENEATH_VERSION(TRACE_TASK, "3");
 
 	ruleset_fd =
 		landlock_create_ruleset(&ruleset_attr, sizeof(ruleset_attr), 0);
@@ -272,16 +276,24 @@ TEST_F(trace_fs, add_rule_path_beneath_flags)
 
 	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_PATH_BENEATH,
 				       &path_beneath, LANDLOCK_ADD_RULE_QUIET));
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_PATH_BENEATH,
+				       &path_beneath,
+				       LANDLOCK_ADD_RULE_QUIET |
+					       LANDLOCK_ADD_RULE_INTERSECT));
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_PATH_BENEATH,
+				       &path_beneath,
+				       LANDLOCK_ADD_RULE_INTERSECT));
 	ASSERT_EQ(0, close(path_beneath.parent_fd));
 	ASSERT_EQ(0, close(ruleset_fd));
 
 	buf = tracefs_read_buf();
 	ASSERT_NE(NULL, buf);
 
-	count = tracefs_count_matches(buf, version_1);
-	ASSERT_EQ(1, count)
+	count = tracefs_count_matches(buf,
+				      REGEX_ADD_RULE_PATH_BENEATH(TRACE_TASK));
+	ASSERT_EQ(3, count)
 	{
-		TH_LOG("Expected 1 add_rule_path_beneath event, got %d\n%s",
+		TH_LOG("Expected 3 add_rule_path_beneath events, got %d\n%s",
 		       count, buf);
 	}
 
@@ -301,6 +313,12 @@ TEST_F(trace_fs, add_rule_path_beneath_flags)
 	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "flags", field_buf,
 					   sizeof(field_buf)));
 	EXPECT_STREQ("quiet", field_buf);
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_2, "flags", field_buf,
+					   sizeof(field_buf)));
+	EXPECT_STREQ("quiet|intersect", field_buf);
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_3, "flags", field_buf,
+					   sizeof(field_buf)));
+	EXPECT_STREQ("intersect", field_buf);
 
 	/* Path should be /usr. */
 	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "path", field_buf,

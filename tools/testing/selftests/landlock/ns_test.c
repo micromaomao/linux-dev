@@ -2374,6 +2374,8 @@ TEST_F(ns_trace, rule_events)
 		REGEX_ADD_RULE_NAMESPACE_VERSION(TRACE_TASK, "2");
 	const char *const version_3 =
 		REGEX_ADD_RULE_NAMESPACE_VERSION(TRACE_TASK, "3");
+	const char *const version_4 =
+		REGEX_ADD_RULE_NAMESPACE_VERSION(TRACE_TASK, "4");
 	const struct landlock_namespace_attr valid_attr = {
 		.permissions = LANDLOCK_PERMISSION_NAMESPACE_USE,
 		.allowed_namespace_types = CLONE_NEWUTS,
@@ -2403,6 +2405,9 @@ TEST_F(ns_trace, rule_events)
 	ASSERT_EQ(EINVAL, errno);
 	ASSERT_EQ(0, add_ns_rule_full(ruleset_fd, CLONE_NEWUTS, CLONE_NEWNET));
 	ASSERT_EQ(0, add_ns_rule(ruleset_fd, 1ULL << 63));
+	ASSERT_EQ(0,
+		  landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NAMESPACE,
+				    &valid_attr, LANDLOCK_ADD_RULE_INTERSECT));
 	EXPECT_EQ(0, close(ruleset_fd));
 
 	buf = tracefs_read_buf();
@@ -2415,14 +2420,18 @@ TEST_F(ns_trace, rule_events)
 			     "handled_permissions", field, sizeof(field)));
 	EXPECT_STREQ("namespace.use", field);
 
-	ASSERT_EQ(3,
+	ASSERT_EQ(4,
 		  tracefs_count_matches(buf, "landlock_add_rule_namespace: "));
-	ASSERT_EQ(3, tracefs_count_matches(
+	ASSERT_EQ(4, tracefs_count_matches(
 			     buf, REGEX_ADD_RULE_NAMESPACE(TRACE_TASK)));
 	EXPECT_EQ(1, tracefs_count_matches(buf, version_1));
 	EXPECT_EQ(1, tracefs_count_matches(buf, version_2));
 	EXPECT_EQ(1, tracefs_count_matches(buf, version_3));
+	EXPECT_EQ(1, tracefs_count_matches(buf, version_4));
 
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "flags", field,
+					   sizeof(field)));
+	EXPECT_STREQ("", field);
 	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "permissions", field,
 					   sizeof(field)));
 	EXPECT_STREQ("namespace.use", field);
@@ -2469,6 +2478,10 @@ TEST_F(ns_trace, rule_events)
 		  tracefs_extract_field(buf, version_3, "quiet_namespace_types",
 					field, sizeof(field)));
 	EXPECT_STREQ("0x0", field);
+
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_4, "flags", field,
+					   sizeof(field)));
+	EXPECT_STREQ("intersect", field);
 
 	free(buf);
 }
