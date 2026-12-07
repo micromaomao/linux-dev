@@ -87,21 +87,29 @@
  */
 #define KWORKER_TASK "kworker/[0-9]\\+:[0-9]\\+"
 
-#define REGEX_ADD_RULE_PATH_BENEATH(task)  \
-	TRACE_PREFIX(task)                 \
-	"landlock_add_rule_path_beneath: " \
-	"ruleset=[0-9a-f]\\+\\.[0-9]\\+ "  \
-	"access_rights=[a-z_|]* "          \
-	"dev=[0-9]\\+:[0-9]\\+ "           \
-	"ino=[0-9]\\+ "                    \
+#define REGEX_ADD_RULE_PATH_BENEATH_VERSION(task, version) \
+	TRACE_PREFIX(task)                                 \
+	"landlock_add_rule_path_beneath: "                 \
+	"ruleset=[0-9a-f]\\+\\." version " "               \
+	"access_rights=[a-z_|]* "                          \
+	"dev=[0-9]\\+:[0-9]\\+ "                           \
+	"ino=[0-9]\\+ "                                    \
+	"flags=[a-z_|]* "                                  \
 	"path=[^ ]\\+$"
 
-#define REGEX_ADD_RULE_NET_PORT(task)     \
-	TRACE_PREFIX(task)                \
-	"landlock_add_rule_net_port: "    \
-	"ruleset=[0-9a-f]\\+\\.[0-9]\\+ " \
-	"access_rights=[a-z_|]* "         \
-	"port=[0-9]\\+$"
+#define REGEX_ADD_RULE_PATH_BENEATH(task) \
+	REGEX_ADD_RULE_PATH_BENEATH_VERSION(task, "[0-9]\\+")
+
+#define REGEX_ADD_RULE_NET_PORT_VERSION(task, version) \
+	TRACE_PREFIX(task)                             \
+	"landlock_add_rule_net_port: "                 \
+	"ruleset=[0-9a-f]\\+\\." version " "           \
+	"access_rights=[a-z_|]* "                      \
+	"port=[0-9]\\+ "                               \
+	"flags=[a-z_|]*$"
+
+#define REGEX_ADD_RULE_NET_PORT(task) \
+	REGEX_ADD_RULE_NET_PORT_VERSION(task, "[0-9]\\+")
 
 #define REGEX_ADD_RULE_NAMESPACE_VERSION(task, version) \
 	TRACE_PREFIX(task)                              \

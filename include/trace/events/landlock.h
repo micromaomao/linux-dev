@@ -201,6 +201,9 @@ static inline const char *__trace_landlock_print_layers(
 #define _LANDLOCK_FS_BLOCKER_TYPE_NAMES \
 	{ LANDLOCK_REQUEST_FS_CHANGE_TOPOLOGY, "change_topology" }
 
+#define _LANDLOCK_ADD_RULE_FLAG_NAMES \
+	{ LANDLOCK_ADD_RULE_QUIET, "quiet" }
+
 /**
  * DOC: Landlock trace events
  *
@@ -438,6 +441,7 @@ TRACE_EVENT(landlock_add_rule_path_beneath,
 		__field(	access_mask_t,	access_rights	)
 		__field(	dev_t,		dev		)
 		__field(	ino_t,		ino		)
+		__field(	u32,		flags		)
 		__string(	pathname,	pathname	)
 	),
 
@@ -452,13 +456,15 @@ TRACE_EVENT(landlock_add_rule_path_beneath,
 		 * but it will be the same used by audit.
 		 */
 		__entry->ino		= d_backing_inode(path->dentry)->i_ino;
+		__entry->flags		= flags;
 		__assign_str(pathname);
 	),
 
-	TP_printk("ruleset=%llx.%llu access_rights=%s dev=%u:%u ino=%lu path=%s",
+	TP_printk("ruleset=%llx.%llu access_rights=%s dev=%u:%u ino=%lu flags=%s path=%s",
 		__entry->ruleset_id, __entry->ruleset_version,
 		__print_flags(__entry->access_rights, "|", _LANDLOCK_ACCESS_FS_NAMES),
 		MAJOR(__entry->dev), MINOR(__entry->dev), __entry->ino,
+		__print_flags(__entry->flags, "|", _LANDLOCK_ADD_RULE_FLAG_NAMES),
 		__trace_print_untrusted_str(p, __get_str(pathname),
 					    __get_dynamic_array_len(pathname) - 1))
 );
@@ -490,6 +496,7 @@ TRACE_EVENT(landlock_add_rule_net_port,
 		__field(	u64,		ruleset_id	)
 		__field(	u64,		ruleset_version	)
 		__field(	access_mask_t,	access_rights	)
+		__field(	u32,		flags		)
 		__field(	u64,		port		)
 	),
 
@@ -498,13 +505,15 @@ TRACE_EVENT(landlock_add_rule_net_port,
 		__entry->ruleset_id	= ruleset->id;
 		__entry->ruleset_version = ruleset->version;
 		__entry->access_rights	= access_rights;
+		__entry->flags		= flags;
 		__entry->port		= port;
 	),
 
-	TP_printk("ruleset=%llx.%llu access_rights=%s port=%llu",
+	TP_printk("ruleset=%llx.%llu access_rights=%s port=%llu flags=%s",
 		__entry->ruleset_id, __entry->ruleset_version,
 		__print_flags(__entry->access_rights, "|", _LANDLOCK_ACCESS_NET_NAMES),
-		__entry->port)
+		__entry->port,
+		__print_flags(__entry->flags, "|", _LANDLOCK_ADD_RULE_FLAG_NAMES))
 );
 
 /**
@@ -1268,6 +1277,7 @@ TRACE_EVENT(landlock_deny_scope_abstract_unix_socket,
 					    __get_dynamic_array_len(sun_path) - 1))
 );
 
+#undef _LANDLOCK_ADD_RULE_FLAG_NAMES
 #undef _LANDLOCK_FS_BLOCKER_TYPE_NAMES
 #undef _LANDLOCK_NAME_ENTRY
 
