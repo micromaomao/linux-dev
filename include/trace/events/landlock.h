@@ -201,8 +201,9 @@ static inline const char *__trace_landlock_print_layers(
 #define _LANDLOCK_FS_BLOCKER_TYPE_NAMES \
 	{ LANDLOCK_REQUEST_FS_CHANGE_TOPOLOGY, "change_topology" }
 
-#define _LANDLOCK_ADD_RULE_FLAG_NAMES \
-	{ LANDLOCK_ADD_RULE_QUIET, "quiet" }
+#define _LANDLOCK_ADD_RULE_FLAG_NAMES			\
+	{ LANDLOCK_ADD_RULE_QUIET,	"quiet" },	\
+	{ LANDLOCK_ADD_RULE_INTERSECT,	"intersect" }
 
 /**
  * DOC: Landlock trace events
@@ -547,6 +548,7 @@ TRACE_EVENT(landlock_add_rule_namespace,
 		__field(	access_mask_t,	permissions		)
 		__field(	u64,		allowed_namespace_types	)
 		__field(	u64,		quiet_namespace_types	)
+		__field(	u32,		flags			)
 	),
 
 	TP_fast_assign(
@@ -556,14 +558,16 @@ TRACE_EVENT(landlock_add_rule_namespace,
 		__entry->permissions		= permissions;
 		__entry->allowed_namespace_types = allowed_namespace_types;
 		__entry->quiet_namespace_types	= quiet_namespace_types;
+		__entry->flags			= flags;
 	),
 
-	TP_printk("ruleset=%llx.%llu permissions=%s allowed_namespace_types=0x%llx quiet_namespace_types=0x%llx",
+	TP_printk("ruleset=%llx.%llu permissions=%s allowed_namespace_types=0x%llx quiet_namespace_types=0x%llx flags=%s",
 		__entry->ruleset_id, __entry->ruleset_version,
 		__print_flags(__entry->permissions, "|",
 			      _LANDLOCK_PERMISSION_NAMES),
 		__entry->allowed_namespace_types,
-		__entry->quiet_namespace_types)
+		__entry->quiet_namespace_types,
+		__print_flags(__entry->flags, "|", _LANDLOCK_ADD_RULE_FLAG_NAMES))
 );
 
 /**
@@ -595,6 +599,7 @@ TRACE_EVENT(landlock_add_rule_capability,
 		__field(	access_mask_t,	permissions		)
 		__field(	u64,		allowed_capabilities	)
 		__field(	u64,		quiet_capabilities	)
+		__field(	u32,		flags			)
 	),
 
 	TP_fast_assign(
@@ -604,13 +609,15 @@ TRACE_EVENT(landlock_add_rule_capability,
 		__entry->permissions		= permissions;
 		__entry->allowed_capabilities	= allowed_capabilities;
 		__entry->quiet_capabilities	= quiet_capabilities;
+		__entry->flags			= flags;
 	),
 
-	TP_printk("ruleset=%llx.%llu permissions=%s allowed_capabilities=0x%llx quiet_capabilities=0x%llx",
+	TP_printk("ruleset=%llx.%llu permissions=%s allowed_capabilities=0x%llx quiet_capabilities=0x%llx flags=%s",
 		__entry->ruleset_id, __entry->ruleset_version,
 		__print_flags(__entry->permissions, "|",
 			      _LANDLOCK_PERMISSION_NAMES),
-		__entry->allowed_capabilities, __entry->quiet_capabilities)
+		__entry->allowed_capabilities, __entry->quiet_capabilities,
+		__print_flags(__entry->flags, "|", _LANDLOCK_ADD_RULE_FLAG_NAMES))
 );
 
 /**

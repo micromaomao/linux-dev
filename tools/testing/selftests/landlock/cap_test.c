@@ -1527,6 +1527,8 @@ TEST_F(cap_trace, rule_events)
 		REGEX_ADD_RULE_CAPABILITY_VERSION(TRACE_TASK, "2");
 	const char *const version_3 =
 		REGEX_ADD_RULE_CAPABILITY_VERSION(TRACE_TASK, "3");
+	const char *const version_4 =
+		REGEX_ADD_RULE_CAPABILITY_VERSION(TRACE_TASK, "4");
 	const struct landlock_capability_attr valid_attr = {
 		.permissions = LANDLOCK_PERMISSION_CAPABILITY_USE,
 		.allowed_capabilities = 1ULL << CAP_SYS_ADMIN,
@@ -1558,6 +1560,9 @@ TEST_F(cap_trace, rule_events)
 	ASSERT_EQ(0, add_cap_rule_full(ruleset_fd, 1ULL << CAP_SYS_ADMIN,
 				       1ULL << CAP_SYS_CHROOT));
 	ASSERT_EQ(0, add_cap_rule(ruleset_fd, 63));
+	ASSERT_EQ(0, landlock_add_rule(ruleset_fd, LANDLOCK_RULE_CAPABILITY,
+				       &valid_attr,
+				       LANDLOCK_ADD_RULE_INTERSECT));
 	EXPECT_EQ(0, close(ruleset_fd));
 
 	buf = tracefs_read_buf();
@@ -1570,14 +1575,18 @@ TEST_F(cap_trace, rule_events)
 			     "handled_permissions", field, sizeof(field)));
 	EXPECT_STREQ("capability.use", field);
 
-	ASSERT_EQ(3,
+	ASSERT_EQ(4,
 		  tracefs_count_matches(buf, "landlock_add_rule_capability: "));
-	ASSERT_EQ(3, tracefs_count_matches(
+	ASSERT_EQ(4, tracefs_count_matches(
 			     buf, REGEX_ADD_RULE_CAPABILITY(TRACE_TASK)));
 	EXPECT_EQ(1, tracefs_count_matches(buf, version_1));
 	EXPECT_EQ(1, tracefs_count_matches(buf, version_2));
 	EXPECT_EQ(1, tracefs_count_matches(buf, version_3));
+	EXPECT_EQ(1, tracefs_count_matches(buf, version_4));
 
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "flags", field,
+					   sizeof(field)));
+	EXPECT_STREQ("", field);
 	ASSERT_EQ(0, tracefs_extract_field(buf, version_1, "permissions", field,
 					   sizeof(field)));
 	EXPECT_STREQ("capability.use", field);
@@ -1616,6 +1625,10 @@ TEST_F(cap_trace, rule_events)
 	ASSERT_EQ(0, tracefs_extract_field(buf, version_3, "quiet_capabilities",
 					   field, sizeof(field)));
 	EXPECT_STREQ("0x0", field);
+
+	ASSERT_EQ(0, tracefs_extract_field(buf, version_4, "flags", field,
+					   sizeof(field)));
+	EXPECT_STREQ("intersect", field);
 
 	free(buf);
 }
