@@ -457,6 +457,42 @@ pick_access_mask_for_request_type(const enum landlock_request_type type,
 	}
 }
 
+static bool
+is_permission_quieted(const struct landlock_hierarchy *const youngest_denied,
+		      const access_mask_t permission_bit,
+		      const u64 request_value)
+{
+	u64 quiet;
+
+	if (!get_permission_allowed(&youngest_denied->quiet_permission,
+				    permission_bit, &quiet))
+		return false;
+
+	if (quiet & request_value)
+		return true;
+
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (youngest_denied->supervisor) {
+		scoped_guard(rcu) {
+			const struct landlock_committed_supervisor_rules
+				*committed;
+			u64 sup_quiet;
+
+			committed = landlock_get_supervisor_committed_rules_rcu(
+				youngest_denied->supervisor);
+			if (committed &&
+			    get_permission_allowed(&committed->quiet_permission,
+						   permission_bit, &sup_quiet))
+				quiet |= sup_quiet;
+		}
+		if (quiet & request_value)
+			return true;
+	}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
+
+	return false;
+}
+
 /*
  * Whether a quiet rule silences the denial: the rule must cover the whole
  * denied access in the layer that denied it (a quiet rule in a non-denying
@@ -488,11 +524,13 @@ is_denial_quieted(const struct landlock_request *const request,
 			  LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET);
 	case LANDLOCK_REQUEST_NAMESPACE_CREATE:
 	case LANDLOCK_REQUEST_NAMESPACE_ENTER:
-		return !!(youngest_denied->quiet_permission.ns_types &
-			  landlock_ns_type_to_bit(request->audit.u.ns.ns_type));
+		return is_permission_quieted(
+			youngest_denied, LANDLOCK_PERMISSION_NAMESPACE_USE,
+			landlock_ns_type_to_bit(request->audit.u.ns.ns_type));
 	case LANDLOCK_REQUEST_CAPABILITY:
-		return !!(youngest_denied->quiet_permission.caps &
-			  landlock_cap_to_bit(request->audit.u.cap));
+		return is_permission_quieted(
+			youngest_denied, LANDLOCK_PERMISSION_CAPABILITY_USE,
+			landlock_cap_to_bit(request->audit.u.cap));
 	/*
 	 * Leave LANDLOCK_REQUEST_PTRACE and LANDLOCK_REQUEST_FS_CHANGE_TOPOLOGY
 	 * unhandled for now - they are never quiet.
