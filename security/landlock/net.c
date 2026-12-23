@@ -19,6 +19,7 @@
 #include "log.h"
 #include "net.h"
 #include "ruleset.h"
+#include "supervisor.h"
 
 #include <trace/events/landlock.h>
 
@@ -67,6 +68,19 @@ static bool unmask_layers_net(const struct landlock_domain *const domain,
 		trace_landlock_check_rule_net_port(
 			domain, rule, access_request,
 			ntohs((__force __be16)id.key.data));
+
+#ifdef CONFIG_SECURITY_LANDLOCK_SUPERVISE
+	if (!ret && domain->hierarchy->has_supervisor) {
+		/*
+		 * For supervisor checks on network denial, we pass NULL for the
+		 * committed rules cache so that it will fetch the committed rules
+		 * from the shared supervisor struct itself.  Because there is no
+		 * multi-step pathwalk here, atomicity is not a concern.
+		 */
+		ret = landlock_unmask_supervisor_layers(domain, id, masks,
+							NULL);
+	}
+#endif /* CONFIG_SECURITY_LANDLOCK_SUPERVISE */
 	return ret;
 }
 

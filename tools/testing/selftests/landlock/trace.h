@@ -87,21 +87,29 @@
  */
 #define KWORKER_TASK "kworker/[0-9]\\+:[0-9]\\+"
 
-#define REGEX_ADD_RULE_PATH_BENEATH(task)  \
-	TRACE_PREFIX(task)                 \
-	"landlock_add_rule_path_beneath: " \
-	"ruleset=[0-9a-f]\\+\\.[0-9]\\+ "  \
-	"access_rights=[a-z_|]* "          \
-	"dev=[0-9]\\+:[0-9]\\+ "           \
-	"ino=[0-9]\\+ "                    \
+#define REGEX_ADD_RULE_PATH_BENEATH_VERSION(task, version) \
+	TRACE_PREFIX(task)                                 \
+	"landlock_add_rule_path_beneath: "                 \
+	"ruleset=[0-9a-f]\\+\\." version " "               \
+	"access_rights=[a-z_|]* "                          \
+	"dev=[0-9]\\+:[0-9]\\+ "                           \
+	"ino=[0-9]\\+ "                                    \
+	"flags=[a-z_|]* "                                  \
 	"path=[^ ]\\+$"
 
-#define REGEX_ADD_RULE_NET_PORT(task)     \
-	TRACE_PREFIX(task)                \
-	"landlock_add_rule_net_port: "    \
-	"ruleset=[0-9a-f]\\+\\.[0-9]\\+ " \
-	"access_rights=[a-z_|]* "         \
-	"port=[0-9]\\+$"
+#define REGEX_ADD_RULE_PATH_BENEATH(task) \
+	REGEX_ADD_RULE_PATH_BENEATH_VERSION(task, "[0-9]\\+")
+
+#define REGEX_ADD_RULE_NET_PORT_VERSION(task, version) \
+	TRACE_PREFIX(task)                             \
+	"landlock_add_rule_net_port: "                 \
+	"ruleset=[0-9a-f]\\+\\." version " "           \
+	"access_rights=[a-z_|]* "                      \
+	"port=[0-9]\\+ "                               \
+	"flags=[a-z_|]*$"
+
+#define REGEX_ADD_RULE_NET_PORT(task) \
+	REGEX_ADD_RULE_NET_PORT_VERSION(task, "[0-9]\\+")
 
 #define REGEX_ADD_RULE_NAMESPACE_VERSION(task, version) \
 	TRACE_PREFIX(task)                              \
@@ -109,7 +117,8 @@
 	"ruleset=[0-9a-f]\\+\\." version " "            \
 	"permissions=[a-z._|]* "                        \
 	"allowed_namespace_types=0x[0-9a-f]\\+ "        \
-	"quiet_namespace_types=0x[0-9a-f]\\+$"
+	"quiet_namespace_types=0x[0-9a-f]\\+ "          \
+	"flags=[a-z_|]*$"
 
 #define REGEX_ADD_RULE_NAMESPACE(task) \
 	REGEX_ADD_RULE_NAMESPACE_VERSION(task, "[0-9]\\+")
@@ -120,7 +129,8 @@
 	"ruleset=[0-9a-f]\\+\\." version " "             \
 	"permissions=[a-z._|]* "                         \
 	"allowed_capabilities=0x[0-9a-f]\\+ "            \
-	"quiet_capabilities=0x[0-9a-f]\\+$"
+	"quiet_capabilities=0x[0-9a-f]\\+ "              \
+	"flags=[a-z_|]*$"
 
 #define REGEX_ADD_RULE_CAPABILITY(task) \
 	REGEX_ADD_RULE_CAPABILITY_VERSION(task, "[0-9]\\+")
