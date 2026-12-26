@@ -348,7 +348,7 @@ qemuFlags+=(
     -nographic
     -nodefaults
     -pidfile .qemu.pid
-    -gdb tcp:127.0.0.1:1234
+    -gdb "unix:$PWD/.qemu.gdbserver.sock,server=on,wait=off"
 )
 
 touch "$DISK"
@@ -374,10 +374,15 @@ sudo chown $(id -u):$(id -g) "$DISK"
     if [[ $kgdboc == 1 ]]; then
         sudo chown $(id -u):$(id -g) $PWD/kgdb.sock
     fi
+    sudo chown $(id -u):$(id -g) $PWD/.qemu.gdbserver.sock
     sudo chown $(id -u):$(id -g) $PWD/.qemu.pid
 } &
 
 function exit_function {
+    sudo rm -f "$PWD/.qemu.gdbserver.sock"
+    if [[ $kgdboc == 1 ]]; then
+        sudo rm -f "$PWD/kgdb.sock"
+    fi
     if [[ ${#virtiofsd_pids[@]} -gt 0 ]]; then
         kill "${virtiofsd_pids[@]}"
     fi

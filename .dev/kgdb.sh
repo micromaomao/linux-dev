@@ -3,7 +3,7 @@ cd $(dirname $0)
 
 extra_args=()
 
-target_cmd='target remote localhost:1234'
+target_cmd="target remote $PWD/.qemu.gdbserver.sock"
 
 function show_help () {
     echo "Usage: kgdb.sh [OPTIONS]"
@@ -27,7 +27,7 @@ while [ "${1:-}" != '' ]; do
             )
             ;;
         --kgdb)
-            target_cmd='target remote kgdb.sock'
+            target_cmd="target remote $PWD/kgdb.sock"
             ;;
         -h|--help)
             show_help
